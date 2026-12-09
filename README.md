@@ -4,14 +4,90 @@
 
 ## 快速试玩
 
-1. 部署并启动后端。三端填入同一个服务器地址，例如 `https://play.example.com`。
-2. 在 macOS 主持端输入部署时的主持人口令，设置房名、时长和鬼的人数，创建房间。直接调用 API 时，建房传入 `rulesVersion: 2` 启用规则升级后的抓捕照片要求。
-3. 两名或更多玩家用同一邀请码和不同昵称加入。裁判阵营独立于玩家名额。游戏开始后阵营公开，邀请码停止接收新玩家。
-4. 主持人发布任务。玩家领取后填写文字凭证，也可附一张现场照片。审核通过后发放配置的积分或卡片，驳回后可在任务截止前重交。
-5. 鬼队玩家选择仍在参赛的人队目标并上报，在 V2 房间附一张 JPEG 照片。倒计时结束后锁定积分，既有待审抓捕可继续核查。玩家退出后原有积分计入所属阵营。
-6. 公网实测时，让两部手机关闭 Wi‑Fi，各自用移动网络连接后端，分别测一局抓捕终局和一局到点评分。
+1. 按[服务端部署](#服务端部署docker-compose)启动后端，并准备服务器 HTTPS 地址和主持密钥。
+2. 下载并安装[客户端](#客户端安装与使用)。主持端和玩家端填写同一个服务器 HTTPS 地址。
+3. 主持人在 Mac 创建房间并把六位邀请码发给玩家。玩家输入邀请码和昵称入场。
+4. 主持人开始比赛，玩家按任务卡完成任务并提交文字凭证；照片可选。主持人审核后发放分数或卡片。
+5. 鬼队可上报抓捕。主持人确认任意一条抓捕后比赛立即结束、鬼队获胜；无人被抓时到点比较两队总分，同分平局。
 
 组织者在开场前约定活动边界、集合点和现场判定方式。任务与现场抓捕在对参与者开放的安全活动空间内进行。照片避免出现路人、车牌、证件或住址。
+
+## 服务端部署（Docker Compose）
+
+以下步骤适合新装 Linux 主机。需要一台能被玩家手机访问的服务器、Docker Engine 与 Docker Compose v2、一个解析到该服务器的域名，以及开放的 TCP 80/443 端口。不要将 PostgreSQL 端口直接暴露到公网。Caddy 会自动申请和续期 HTTPS 证书，因此域名 DNS 和公网 80/443 必须先可用。
+
+### 1. 获取源码并配置密钥
+
+在服务器安装 Git、Docker Engine 和 Compose 插件，然后运行：
+
+```sh
+git clone https://github.com/skyteam731/ghost-tag.git
+cd ghost-tag
+cp deploy/env.example .env
+```
+
+编辑 `.env`：`GHOST_DOMAIN` 填纯域名（不要写 `https://`），另外三项分别生成**不同**的随机值：
+
+```sh
+openssl rand -hex 32   # 将输出填入 POSTGRES_PASSWORD
+openssl rand -hex 32   # 将另一份输出填入 GM_SECRET
+openssl rand -hex 32   # 将第三份输出填入 PLAYER_TOKEN_SECRET
+chmod 600 .env
+```
+
+`GM_SECRET` 是主持人最高权限口令，只交给可信主持人；不要提交 `.env`、把口令发在群聊或写进客户端源码。`.env` 已在 `.gitignore` 中排除。
+
+### 2. 启动并检查
+
+```sh
+docker compose config --quiet
+docker compose up --build -d
+docker compose ps
+docker compose logs --tail=100 api proxy
+curl --fail https://你的域名/healthz
+```
+
+健康接口成功时返回 `{"ok":true}`。玩家端的服务器地址填写 `https://你的域名`。反向代理同时转发 REST 和 WSS 实时连接；PostgreSQL 只在 Compose 内网可访问。
+
+### 3. 更新、备份和停止
+
+更新源码并重建服务：
+
+```sh
+git pull --ff-only
+docker compose up --build -d
+docker compose logs --tail=100 api
+```
+
+备份数据库：
+
+```sh
+docker compose exec -T db pg_dump -U ghosttag ghosttag > ghosttag-$(date +%F).sql
+```
+
+请将数据库备份保存到服务器以外的安全位置并定期做恢复演练。普通重启、更新使用 `docker compose down` 或 `docker compose up`；**不要随意运行 `docker compose down -v`**，它会删除数据库和 Caddy 的持久卷。
+
+项目提供的 `GhostTag-Linux-0.2.4.tar.gz` 和 `apply-host-upgrade.sh` 是既有 systemd/Nginx 安装的专用升级包，并非通用新装脚本。新服务器优先使用上面的 Compose 部署方式。超过 200 MiB 的公告附件还要确认 CDN、云防火墙或额外反向代理没有更低的请求体限制；应用单文件上限为 256 MiB。
+
+## 客户端安装与使用
+
+当前可下载的安装包位于 [GitHub Releases](https://github.com/skyteam731/ghost-tag/releases/latest)：
+
+| 平台 | 当前附件 | 安装与启动 |
+| --- | --- | --- |
+| macOS 主持端 | `GhostTagGM-macOS-0.2.4.zip` | 解压并打开 `GhostTagGM.app`。若系统拦截未公证测试包，在 Finder 中按住 Control 点击应用并选择“打开”。 |
+| Android 玩家端 | `GhostTag-Android-0.2.5-test.apk` | 下载 APK 后按 Android 提示允许本次安装来源，完成安装并打开。它以项目测试证书签名，用于测试分发。 |
+| iPhone 玩家端 | 暂无可下载的 IPA/TestFlight 包 | 用 Xcode 16 或更新版本打开 `apple/iOS/GhostTagPlayer.xcodeproj`，选择 `GhostTagPlayer` scheme、设置自己的 Apple Developer 签名团队后构建到设备。 |
+
+**主持人开房**：输入 HTTPS 服务器地址和部署时配置的 `GM_SECRET`，创建房间，设置时长与鬼的数量。把六位邀请码和 HTTPS 地址提供给玩家。主持端可发布任务和公告、审核任务/抓捕/卡片申请、管理玩家、位置共享并控制比赛。主持密钥不要交给玩家。
+
+**玩家入场**：选择服务器地址，输入邀请码和昵称；同一房间每位玩家使用不同昵称。开赛后阵营公开。玩家可以查看待办和公告、领取任务、提交文字凭证（照片按任务要求选择）、购买可售卡片、查看赛况及队友。需要参与位置共享时，按系统提示授予定位权限；玩家可查看并撤回共享状态。
+
+**结束比赛**：确认抓捕会立即判鬼队获胜。比赛到时或主持人提前结束时，先处理截止前受理的抓捕报告；没有成立的抓捕后按双方总分结算，同分平局。
+
+**地图与网络**：Apple 客户端使用 Apple 地图；Android 底图使用 OpenStreetMap 在线瓦片。首次查看某一区域需要网络；中国大陆网络下 OSM 瓦片可能不可达，已浏览区域可能从本机缓存显示。位置共享和后台更新还受系统权限、电量策略及网络状态影响。
+
+## macOS 模拟玩家
 
 ## macOS 模拟玩家
 
