@@ -1,0 +1,60 @@
+name: ghost-tag
+services:
+  db:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ghosttag
+      POSTGRES_USER: ghosttag
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}"
+    volumes:
+      - postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: [CMD-SHELL, "pg_isready -U ghosttag -d ghosttag"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    networks: [database]
+
+  api:
+    build: ./server
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      LISTEN_ADDR: ":8080"
+      PGHOST: db
+      PGUSER: ghosttag
+      PGDATABASE: ghosttag
+      PGPASSWORD: "${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}"
+      PGSSLMODE: disable
+      GM_SECRET: "${GM_SECRET:?Set GM_SECRET}"
+      PLAYER_TOKEN_SECRET: "${PLAYER_TOKEN_SECRET:?Set PLAYER_TOKEN_SECRET}"
+      TRUST_LOCAL_PROXY: "1"
+    networks: [database, gateway]
+
+  proxy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on: [api]
+    environment:
+      GHOST_DOMAIN: "${GHOST_DOMAIN:?Set GHOST_DOMAIN}"
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    networks: [gateway]
+
+networks:
+  database:
+    internal: true
+  gateway:
+
+volumes:
+  postgres:
+  caddy-data:
+  caddy-config:

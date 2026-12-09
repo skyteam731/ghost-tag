@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.GhostTag" parent="android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">#F6F5EF</item>
+        <item name="android:windowSplashScreenBackground">#17251D</item>
+        <item name="android:windowSplashScreenAnimatedIcon">@drawable/ic_ghost_tag</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowLightNavigationBar">true</item>
+        <item name="android:colorAccent">#17251D</item>
+    </style>
+</resources>

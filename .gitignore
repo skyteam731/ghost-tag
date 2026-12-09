@@ -1,0 +1,30 @@
+.env
+.env.*
+*.jks
+*.keystore
+local.properties
+build/
+.build/
+.gradle/
+.kotlin/
+DerivedData/
+xcuserdata/
+.DS_Store
+/tools/.mock-players/
+# Local credentials and account state
+*.pem
+*.p12
+*.mobileprovision
+*.idsig
+*.key
+/tools/.mock-players/
+/tools/ghost-tag-v2
+/tools/*.log
+
+# OS and build metadata
+.DS_Store
+*.xcuserstate
+DerivedData/
+
+# Private project notes
+/memory.md
