@@ -98,15 +98,7 @@ func saveRoom(ctx context.Context, tx pgx.Tx, g *room) error {
 	g.Revision++
 	if g.Status == ended {
 		g.closeTaskAndPurchaseReviews()
-		g.Positions = nil
-		g.ZoneSamples = nil
-		g.LocationConsent = nil
-		g.LiveAutoConsent = nil
-		g.LiveParticipation = nil
-		g.LiveWindowSince = nil
-		g.PenaltyLocationConsent = nil
-	}
-	if g.Status == ended {
+		g.clearLocationData()
 		if _, err := tx.Exec(ctx, "DELETE FROM task_evidence WHERE room_code=$1", g.Code); err != nil {
 			return err
 		}
@@ -123,7 +115,7 @@ func persistRoom(ctx context.Context, tx pgx.Tx, g *room) error {
 	return err
 }
 
-func (s *store) create(ctx context.Context, name string, minutes, ghosts int, expanded bool, key requestKey) (any, error) {
+func (s *store) create(ctx context.Context, name string, minutes, ghosts int, expanded bool, preset *openingPreset, key requestKey) (any, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return nil, err
@@ -142,6 +134,7 @@ func (s *store) create(ctx context.Context, name string, minutes, ghosts int, ex
 		}
 		g := newRoom(code, name, minutes, ghosts)
 		g.Expanded = expanded
+		preset.apply(g)
 		payload, err := json.Marshal(g)
 		if err != nil {
 			return nil, err

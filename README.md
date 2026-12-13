@@ -67,7 +67,7 @@ docker compose exec -T db pg_dump -U ghosttag ghosttag > ghosttag-$(date +%F).sq
 
 请将数据库备份保存到服务器以外的安全位置并定期做恢复演练。普通重启、更新使用 `docker compose down` 或 `docker compose up`；**不要随意运行 `docker compose down -v`**，它会删除数据库和 Caddy 的持久卷。
 
-项目提供的 `GhostTag-Linux-0.2.4.tar.gz` 和 `apply-host-upgrade.sh` 是既有 systemd/Nginx 安装的专用升级包，并非通用新装脚本。新服务器优先使用上面的 Compose 部署方式。超过 200 MiB 的公告附件还要确认 CDN、云防火墙或额外反向代理没有更低的请求体限制；应用单文件上限为 256 MiB。
+项目提供的 `GhostTag-Linux-0.2.7.tar.gz` 和 `apply-host-upgrade.sh` 是既有 systemd/Nginx 安装的专用升级包，并非通用新装脚本。新服务器优先使用上面的 Compose 部署方式。超过 200 MiB 的公告附件还要确认 CDN、云防火墙或额外反向代理没有更低的请求体限制；应用单文件上限为 256 MiB。
 
 ## 客户端安装与使用
 
@@ -75,8 +75,8 @@ docker compose exec -T db pg_dump -U ghosttag ghosttag > ghosttag-$(date +%F).sq
 
 | 平台 | 当前附件 | 安装与启动 |
 | --- | --- | --- |
-| macOS 主持端 | `GhostTagGM-macOS-0.2.4.zip` | 解压并打开 `GhostTagGM.app`。若系统拦截未公证测试包，在 Finder 中按住 Control 点击应用并选择“打开”。 |
-| Android 玩家端 | `GhostTag-Android-0.2.5-test.apk` | 下载 APK 后按 Android 提示允许本次安装来源，完成安装并打开。它以项目测试证书签名，用于测试分发。 |
+| macOS 主持端 | `GhostTagGM-macOS-0.2.7.zip` | 解压并打开 `GhostTagGM.app`。若系统拦截未公证测试包，在 Finder 中按住 Control 点击应用并选择“打开”。 |
+| Android 玩家端 | `GhostTag-Android-0.2.7-test.apk` | 下载 APK 后按 Android 提示允许本次安装来源，完成安装并打开。它以项目测试证书签名，用于测试分发。 |
 | iPhone 玩家端 | 暂无可下载的 IPA/TestFlight 包 | 用 Xcode 16 或更新版本打开 `apple/iOS/GhostTagPlayer.xcodeproj`，选择 `GhostTagPlayer` scheme、设置自己的 Apple Developer 签名团队后构建到设备。 |
 
 **主持人开房**：输入 HTTPS 服务器地址和部署时配置的 `GM_SECRET`，创建房间，设置时长与鬼的数量。把六位邀请码和 HTTPS 地址提供给玩家。主持端可发布任务和公告、审核任务/抓捕/卡片申请、管理玩家、位置共享并控制比赛。主持密钥不要交给玩家。
@@ -87,7 +87,17 @@ docker compose exec -T db pg_dump -U ghosttag ghosttag > ghosttag-$(date +%F).sq
 
 **地图与网络**：Apple 客户端使用 Apple 地图；Android 底图使用 OpenStreetMap 在线瓦片。首次查看某一区域需要网络；中国大陆网络下 OSM 瓦片可能不可达，已浏览区域可能从本机缓存显示。位置共享和后台更新还受系统权限、电量策略及网络状态影响。
 
-## macOS 模拟玩家
+## 试玩开局与提示卡
+
+开局后，玩家在赛况页看到一项可做任务。已领取且尚未完成的任务优先，其次按预计用时推荐。已提交的任务显示为「已送审」，可打开审核进度，也可开始下一项任务。主持台各比赛页面与审核窗口均显示比赛状态、倒计时和待审数量，并可暂停或继续。
+
+可在独立测试房试一轮提示卡：
+
+1. 主持人在「卡牌」选择「提示券」预设，也可创建一张效果为「解锁任务提示」的卡。试玩时可设为 0 分或给玩家发放一张，说明正式赛的购卡会影响队伍分数。
+2. 新建并发布一张预计用时 3 分钟的文字谜题，例如「2、5、11、23，下一项是什么？写出规律」。在「任务提示」填写「先比较相邻两项之间的差，再看差值怎样变化」。
+3. 玩家从赛况领取任务，进入详情后确认使用提示券。此操作消耗一张卡，使用时不另扣分。玩家在自己的任务详情看到提示，其他玩家仍需各自用卡。提示读完后提交凭证，主持人可在审核窗口处理。
+
+提示卡功能需要更新后的服务端与客户端。预计用时是展示信息，实际截止仍使用已有任务计时规则。
 
 ## macOS 模拟玩家
 
@@ -106,7 +116,7 @@ docker compose exec -T db pg_dump -U ghosttag ghosttag > ghosttag-$(date +%F).sq
 
 ## 下载构建
 
-最新 Android 测试 APK、macOS 裁判端压缩包、Linux 服务端升级包和对应源码压缩包请在 GitHub 的 Releases 页面下载。各平台版本可能不同：Android 地图弱网修复为 0.2.5，macOS 与 Linux 当前发布包为 0.2.4。Android 安装包以项目测试证书签名，仅供本项目测试分发。
+最新 Android 测试 APK、macOS 裁判端压缩包、Linux 服务端升级包和对应源码压缩包请在 GitHub 的 Releases 页面下载。本次 Android、macOS 和 Linux 发布包均为 0.2.7。Android 安装包以项目测试证书签名，仅供本项目测试分发。
 
 ## V2 规则与接口
 
@@ -176,6 +186,8 @@ location /api/v1/rooms/ {
 推送签名密钥和服务账号凭证放在服务端密钥存储中。通知只携带必要的事件标识。照片、坐标与审核详情仍通过认证接口读取。
 
 ## 开发与构建
+
+项目演进见[分阶段路线图](docs/roadmap.md)、[源码基线](docs/audit/current-state.md)与[验收记录](docs/audit/validation.md)。
 
 - 后端位于 `server/`，API 契约在 [docs/openapi.yaml](docs/openapi.yaml)。题库在 `server/catalog.json`。
 - Apple 源码位于 `apple/`。macOS 最低版本 13，iOS 最低版本 16。构建和打开工程的命令见 [Apple 客户端说明](apple/README.md)。iOS 真机和 TestFlight 需要完整 Xcode 与 Apple Developer 团队签名。

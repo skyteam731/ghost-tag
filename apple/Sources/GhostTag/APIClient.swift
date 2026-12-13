@@ -250,15 +250,22 @@ final class GameSession: ObservableObject {
         }
     }
 
-    func create(host: String, secret: String, name: String, minutes: Int, ghosts: Int) async {
+    func create(host: String, secret: String, name: String, minutes: Int, ghosts: Int,
+                preset: [String: Any]? = nil) async {
         await perform {
             let client = try APIClient(host: host)
             let token = secret.trimmingCharacters(in: .whitespacesAndNewlines)
             let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !token.isEmpty else { throw ClientError.message("请输入主持密钥。") }
             guard !name.isEmpty else { throw ClientError.message("请输入房间名称。") }
-            let response = try await post(CodeResponse.self, using: client, path: "/rooms", bearer: token,
-                body: ["name": name, "durationMinutes": minutes, "ghostCount": ghosts, "rulesVersion": 2])
+            var payload: [String: Any] = ["name": name, "durationMinutes": minutes, "ghostCount": ghosts, "rulesVersion": 2]
+            if let preset { payload["preset"] = preset }
+            let response: CodeResponse
+            do {
+                response = try await post(CodeResponse.self, using: client, path: "/rooms", bearer: token, body: payload)
+            } catch ClientError.server(400, let message) where preset != nil {
+                throw ClientError.message("未能导入预设。\(message) 若使用旧服务端，请升级或移除预设后建房。")
+            }
             remember(.init(host: client.origin.absoluteString, code: try validCode(response.code), nickname: "", playerID: nil), credential: token)
             await enterSavedRoom()
         }
@@ -303,7 +310,12 @@ final class GameSession: ObservableObject {
         guard let saved, let credential else { throw ClientError.message("请先连接房间。") }
         let client = try APIClient(host: saved.host)
         let path = "/rooms/\(saved.code)/v2/reviews/\(review.id)/photo"
-        return try await client.fetch(client.request(path, bearer: credential))
+        var request = client.request(path, bearer: credential)
+        if let url = request.url, var parts = URLComponents(url: url, resolvingAgainstBaseURL: false) {
+            parts.queryItems = [URLQueryItem(name: "revision", value: String(review.revision ?? 0))]
+            request.url = parts.url
+        }
+        return try await client.fetch(request)
     }
 
     func upload(_ source: URL, kind: String) async throws -> AnnouncementAttachment {

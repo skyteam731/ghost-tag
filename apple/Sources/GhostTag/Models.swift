@@ -100,10 +100,12 @@ struct RoomSnapshot: Decodable {
     let penalties: [ZonePenalty]?
     let locationSharing: LocationSettings?
     let publicLocationConsent: Bool?
+    let liveWindowId: String?
     let liveAutoConsent: Bool?
     let liveLocationJoined: Bool?
     let liveLocationEligible: Bool?
     let connectedPlayerIds: [String]?
+    let readyPlayerIds: [String]?
     let locationConsent: Bool?
     let penaltyLocationConsent: Bool?
     let playerSettings: [GMPlayerSettings]?
@@ -118,6 +120,11 @@ struct RoomSnapshot: Decodable {
             RoomReview(id: $0.id, kind: "capture", status: $0.status, playerId: $0.ghostId,
                        title: "抓捕报告", note: $0.note, targetId: $0.targetId)
         }
+    }
+
+    func myTaskReviews(for taskID: String) -> [RoomReview] {
+        // 使用提示卡也会产生带任务 ID 的操作记录。
+        reviewItems.filter { $0.taskId == taskID && $0.kind == "task" && $0.playerId == viewer.id }
     }
 
     func cardName(_ id: String) -> String { cards?.first { $0.id == id }?.title ?? "卡片" }
@@ -184,6 +191,9 @@ struct GameTask: Decodable, Identifiable, Hashable {
     let eligible: Bool?
     let expired: Bool?
     let penalty: ZoneRule?
+    let estimatedMinutes: Int?
+    let hintAvailable: Bool?
+    let hint: String?
 
     var categoryLabel: String {
         ["quiz": "问答", "photo": "拍照", "action": "挑战"][category] ?? category
@@ -216,6 +226,7 @@ struct MarketCard: Decodable, Identifiable {
     let description: String
     let price: Int
     let status: CardAvailability
+    let effect: String?
 }
 
 struct CardHolding: Decodable {
@@ -244,6 +255,7 @@ struct RoomReview: Decodable, Identifiable {
     var answer: String? = nil
     var hasPhoto: Bool? = nil
     var delta: Int? = nil
+    var revision: Int? = nil
 
     var kindLabel: String {
         ["task": "任务", "capture": "抓捕", "purchase": "购卡", "score": "积分", "change": "玩家调整"][kind] ?? kind
@@ -264,6 +276,7 @@ struct RoomTodo: Decodable, Identifiable {
 }
 
 struct LocationSettings: Decodable {
+    let sharingDisabled: Bool?
     let enabled: Bool
     let intervalMinutes: Int
     let publicationMode: String?

@@ -60,14 +60,17 @@ func TestLiveLocationAudienceAndCadence(t *testing.T) {
 	if err := setLocationSharing(nil, nil, &g, host, editedStart, settings); err != nil {
 		t.Fatal(err)
 	}
-	if deadline := g.nextDeadline(); deadline == nil || !deadline.Equal(end) {
-		t.Fatal("editing an open window must keep the scheduler on the end boundary")
+	if deadline := g.nextDeadline(); deadline == nil || !deadline.Equal(start.Add(20*time.Second)) {
+		t.Fatal("a public point must expire before the end of the window")
 	}
 	if err := g.setLiveConsent(participant, editedStart, locationConsent{Scope: "liveJoin"}); err != nil {
 		t.Fatal(err)
 	}
 	if g.liveJoined(participant.ID, editedStart) || visible(opponent, editedStart) != 0 {
 		t.Fatal("leaving live sharing did not immediately hide the position")
+	}
+	if deadline := g.nextDeadline(); deadline == nil || !deadline.Equal(end) {
+		t.Fatal("after removing the last live point the next deadline must be the end boundary")
 	}
 	if !g.advanceLiveWindow(end) || g.nextDeadline() != nil || !g.LiveAutoConsent[participant.ID] {
 		t.Fatal("end of the scheduled window must retain only automatic background authorization")

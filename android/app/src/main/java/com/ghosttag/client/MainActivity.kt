@@ -93,10 +93,7 @@ class MainActivity : ComponentActivity() {
     private fun readDestination(intent: Intent) {
         if (intent.action == Intent.ACTION_VIEW) {
             val uri = intent.data ?: return
-            if (uri.isHierarchical && uri.scheme == "ghosttag" && uri.host == "join" && uri.path.orEmpty().isEmpty()) {
-                inviteCode = uri.getQueryParameter("room")?.trim()?.uppercase(Locale.ROOT)
-                    ?.takeIf(ROOM_CODE::matches)
-            }
+            inviteCode = invitationRoom(uri.toString())
             return
         }
         val screen = intent.getStringExtra("destination") ?: return
@@ -164,11 +161,21 @@ private fun JoinScreen(state: PlayerState, model: PlayerModel, inviteCode: Strin
             Text("加入房间", style = MaterialTheme.typography.titleLarge)
             OutlinedTextField(
                 value = code, onValueChange = {
-                    code = it.uppercase(Locale.ROOT).filter { symbol -> symbol in "ABCDEFGHJKLMNPQRSTUVWXYZ23456789" }.take(6)
+                    val invited = invitationRoom(it)
+                    if (invited != null) {
+                        host = DEFAULT_SERVER
+                        showServer = false
+                        code = invited
+                    } else if (it.contains("://")) {
+                        code = ""
+                        checked = true
+                    } else {
+                        code = it.uppercase(Locale.ROOT).filter { symbol -> symbol in "ABCDEFGHJKLMNPQRSTUVWXYZ23456789" }.take(6)
+                    }
                     model.clearFeedback()
                 },
                 modifier = Modifier.fillMaxWidth(), enabled = !isBusy, singleLine = true,
-                label = { Text("房间码") }, placeholder = { Text("6 位字母或数字") }, shape = ButtonShape,
+                label = { Text("房间码或邀请链接") }, placeholder = { Text("输入 6 位房间码，或粘贴链接") }, shape = ButtonShape,
                 isError = checked && !codeValid,
                 supportingText = if (checked && !codeValid) ({ Text("请输入完整房间码") }) else null,
                 textStyle = MaterialTheme.typography.bodyLarge.copy(fontFamily = FontFamily.Monospace,
@@ -212,6 +219,11 @@ private fun JoinScreen(state: PlayerState, model: PlayerModel, inviteCode: Strin
 
 internal const val DEFAULT_SERVER = "https://ghost.insetext.com"
 internal val ROOM_CODE = Regex("[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{6}")
+private val roomInvitation = Regex(
+    """(?:ghosttag://join/?\?room=|https://ghost\.insetext\.com/join\?room=|https://insetext\.com/ghost/?(?:#join=|\?room=))([a-zA-Z2-9]{6})"""
+)
+internal fun invitationRoom(value: String): String? =
+    roomInvitation.matchEntire(value.trim())?.groupValues?.get(1)?.uppercase(Locale.ROOT)?.takeIf(ROOM_CODE::matches)
 
 @Composable
 private fun StorageRecovery(state: PlayerState, model: PlayerModel) {

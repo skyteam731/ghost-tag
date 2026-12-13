@@ -27,7 +27,7 @@ for architecture in $architectures; do
         *) echo "不支持的架构：$architecture" >&2; exit 2 ;;
     esac
     binary="$build_dir/GhostTagGM-$architecture"
-    xcrun swiftc -swift-version 6 -target "$architecture-apple-macosx13.0" \
+    xcrun swiftc -swift-version 6 -sdk "${SDKROOT:-$(xcrun --sdk macosx --show-sdk-path)}" -target "$architecture-apple-macosx13.0" \
         -module-cache-path "$build_dir/ModuleCache" "${options[@]}" \
         "$project_dir"/Sources/GhostTag/*.swift -o "$binary"
     binaries+=("$binary")
@@ -41,6 +41,7 @@ else
 fi
 
 cp "$project_dir/Config/AppIcon.icns" "$app_path/Contents/Resources/AppIcon.icns"
+cp "$project_dir/../server/catalog.json" "$project_dir/../server/portal/presets.json" "$app_path/Contents/Resources/"
 cp "$project_dir/Config/macOS-Info.plist" "$app_path/Contents/Info.plist"
 if [[ "$configuration" == Debug ]]; then
     /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier com.zephyracle.ghosttag.gm.debug" "$app_path/Contents/Info.plist"

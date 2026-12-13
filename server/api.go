@@ -14,6 +14,7 @@ import (
 	"log"
 	"net/http"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -212,10 +213,11 @@ func inviteCode() (string, error) {
 }
 
 type createInput struct {
-	Name            string `json:"name"`
-	DurationMinutes int    `json:"durationMinutes"`
-	GhostCount      int    `json:"ghostCount"`
-	RulesVersion    int    `json:"rulesVersion,omitempty"`
+	Name            string         `json:"name"`
+	DurationMinutes int            `json:"durationMinutes"`
+	GhostCount      int            `json:"ghostCount"`
+	RulesVersion    int            `json:"rulesVersion,omitempty"`
+	Preset          *openingPreset `json:"preset,omitempty"`
 }
 
 func (a *api) createRoom(w http.ResponseWriter, r *http.Request) {
@@ -237,7 +239,11 @@ func (a *api) createRoom(w http.ResponseWriter, r *http.Request) {
 		respond(w, r, nil, invalid("房间名需为 1 到 60 字，时长为 1 到 720 分钟，鬼人数为 1 到 49 人。"))
 		return
 	}
-	value, err := a.store.create(r.Context(), name, input.DurationMinutes, input.GhostCount, input.RulesVersion == 2, key)
+	if err := input.Preset.validate(input.RulesVersion, a.cards); err != nil {
+		respond(w, r, nil, err)
+		return
+	}
+	value, err := a.store.create(r.Context(), name, input.DurationMinutes, input.GhostCount, input.RulesVersion == 2, input.Preset, key)
 	respond(w, r, value, err)
 }
 
@@ -371,7 +377,8 @@ func post[T any](a *api, role string, run command[T]) http.HandlerFunc {
 
 type emptyInput struct{}
 type controlInput struct {
-	Action string `json:"action"`
+	Action           string `json:"action"`
+	ExpectedRevision *int   `json:"expectedRevision,omitempty"`
 }
 type submitInput struct {
 	TaskID string `json:"taskId"`
@@ -379,8 +386,9 @@ type submitInput struct {
 	Photo  string `json:"photo,omitempty"`
 }
 type reviewInput struct {
-	Decision string `json:"decision"`
-	Note     string `json:"note,omitempty"`
+	Decision         string `json:"decision"`
+	Note             string `json:"note,omitempty"`
+	ExpectedRevision *int   `json:"expectedRevision,omitempty"`
 }
 type captureInput struct {
 	TargetID string `json:"targetId"`
@@ -391,6 +399,9 @@ type messageInput struct {
 }
 
 func (a *api) control(_ *http.Request, _ pgx.Tx, g *room, _ player, now time.Time, input controlInput) error {
+	if input.Action == "start" && input.ExpectedRevision != nil && *input.ExpectedRevision != g.Revision {
+		return failure(409, "lobby_changed", "房间状态已变化，请刷新并重新确认开赛。")
+	}
 	return g.control(input.Action, now)
 }
 
@@ -482,6 +493,9 @@ func (a *api) reviewSubmission(r *http.Request, _ pgx.Tx, g *room, _ player, now
 		return invalid("审核说明最多 250 字。")
 	}
 	id := r.PathValue("id")
+	if err := g.checkReviewRevision(id, input.ExpectedRevision); err != nil {
+		return err
+	}
 	if err := g.reviewSubmission(id, input.Decision, note, a.cards); err != nil {
 		return err
 	}
@@ -522,6 +536,11 @@ func (a *api) photo(w http.ResponseWriter, r *http.Request) {
 		if errors.Is(err, pgx.ErrNoRows) {
 			err = missing()
 		}
+		if err == nil {
+			if expected := r.URL.Query().Get("revision"); expected != "" && expected != strconv.Itoa(g.Reviews[r.PathValue("id")].Revision) {
+				err = failure(409, "review_changed", "凭证已更新。请返回审核查看最新版。")
+			}
+		}
 		return bytes, false, err
 	})
 	if err != nil {
@@ -550,7 +569,11 @@ func (a *api) reviewCapture(r *http.Request, _ pgx.Tx, g *room, _ player, _ time
 	if !valid {
 		return invalid("审核说明最多 250 字。")
 	}
-	return g.reviewCapture(r.PathValue("id"), input.Decision, note)
+	id := r.PathValue("id")
+	if err := g.checkReviewRevision(id, input.ExpectedRevision); err != nil {
+		return err
+	}
+	return g.reviewCapture(id, input.Decision, note)
 }
 
 func (a *api) announce(_ *http.Request, _ pgx.Tx, g *room, _ player, now time.Time, input messageInput) error {
@@ -568,11 +591,17 @@ func (a *api) announce(_ *http.Request, _ pgx.Tx, g *room, _ player, now time.Ti
 
 func (a *api) leave(_ *http.Request, _ pgx.Tx, g *room, viewer player, _ time.Time, _ emptyInput) error {
 	g.findPlayer(viewer.ID).Active = false
+	delete(g.Ready, viewer.ID)
 	delete(g.Positions, viewer.ID)
 	delete(g.LocationConsent, viewer.ID)
 	delete(g.PublicLocationConsent, viewer.ID)
 	delete(g.LiveAutoConsent, viewer.ID)
 	delete(g.LiveParticipation, viewer.ID)
 	delete(g.PenaltyLocationConsent, viewer.ID)
+	for id, penalty := range g.Penalties {
+		if penalty.PlayerID == viewer.ID {
+			delete(g.ZoneSamples, id)
+		}
+	}
 	return nil
 }

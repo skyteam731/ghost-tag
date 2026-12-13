@@ -85,6 +85,9 @@ func (a *api) saveReview(r *http.Request, tx pgx.Tx, g *room, viewer player, _ t
 			return err
 		}
 	}
+	if in.ID != "" {
+		record.Revision = g.Revision + 1
+	}
 	if in.TaskID != "" && (record.TaskID == "" || record.TaskID == in.TaskID) {
 		record.TaskID = in.TaskID
 	}
@@ -180,6 +183,19 @@ func (a *api) saveReview(r *http.Request, tx pgx.Tx, g *room, viewer player, _ t
 	return nil
 }
 
+// Untouched records have an implicit revision of zero. Old GM clients may
+// decide those records, but must upgrade to decide a revised submission.
+func (g *room) checkReviewRevision(id string, expected *int) error {
+	revision := g.Reviews[id].Revision
+	if expected == nil && revision != 0 {
+		return failure(409, "review_revision_required", "这条记录已被修改。请使用新版主持端重新查看后审核。")
+	}
+	if expected != nil && *expected != revision {
+		return failure(409, "review_changed", "这条记录已更新。请重新查看凭证后再审核。")
+	}
+	return nil
+}
+
 func (g *room) removeReview(id string) {
 	delete(g.Reviews, id)
 	g.Submissions = slices.DeleteFunc(g.Submissions, func(s submission) bool { return s.ID == id })
@@ -200,6 +216,9 @@ func (a *api) decideReview(r *http.Request, tx pgx.Tx, g *room, viewer player, n
 	}
 	if record.Status != pending {
 		return failure(409, "already_reviewed", "这项审核已处理。")
+	}
+	if err := g.checkReviewRevision(id, in.ExpectedRevision); err != nil {
+		return err
 	}
 	note, ok := bounded(in.Note, 0, 250)
 	if !ok {

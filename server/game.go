@@ -33,24 +33,27 @@ const (
 var catalogData []byte
 
 type task struct {
-	ID              string     `json:"id"`
-	Title           string     `json:"title"`
-	Category        string     `json:"category"`
-	Prompt          string     `json:"prompt"`
-	Points          int        `json:"points"`
-	Tags            []string   `json:"tags,omitempty"`
-	EndsAt          *time.Time `json:"endsAt,omitempty"`
-	DurationMinutes int        `json:"durationMinutes,omitempty"`
-	RewardCardID    string     `json:"rewardCardId,omitempty"`
-	Penalty         *zoneRule  `json:"penalty,omitempty"`
+	ID               string     `json:"id"`
+	Title            string     `json:"title"`
+	Category         string     `json:"category"`
+	Prompt           string     `json:"prompt"`
+	Points           int        `json:"points"`
+	Tags             []string   `json:"tags,omitempty"`
+	EndsAt           *time.Time `json:"endsAt,omitempty"`
+	DurationMinutes  int        `json:"durationMinutes,omitempty"`
+	RewardCardID     string     `json:"rewardCardId,omitempty"`
+	EstimatedMinutes int        `json:"estimatedMinutes,omitempty"`
+	Penalty          *zoneRule  `json:"penalty,omitempty"`
 }
 
 type taskView struct {
 	task
-	Published bool `json:"published"`
-	Claimed   bool `json:"claimed"`
-	Eligible  bool `json:"eligible"`
-	Expired   bool `json:"expired"`
+	Published     bool   `json:"published"`
+	Claimed       bool   `json:"claimed"`
+	Eligible      bool   `json:"eligible"`
+	Expired       bool   `json:"expired"`
+	HintAvailable bool   `json:"hintAvailable,omitempty"`
+	Hint          string `json:"hint,omitempty"`
 }
 
 type player struct {
@@ -113,6 +116,7 @@ type room struct {
 	DurationMinutes        int
 	GhostCount             int
 	Players                []player
+	Ready                  map[string]bool `json:",omitempty"`
 	Published              map[string]bool
 	Claims                 map[string]map[string]bool
 	Announcements          []announcement
@@ -124,7 +128,8 @@ type room struct {
 	Expired                map[string]bool
 	Shop                   map[string]marketplaceCard
 	Inventory              map[string]map[string]int
-	UsedInventory          map[string]map[string]int `json:",omitempty"`
+	UsedInventory          map[string]map[string]int    `json:",omitempty"`
+	UnlockedHints          map[string]map[string]string `json:",omitempty"`
 	Reviews                map[string]reviewRecord
 	LocationSharing        locationSettings
 	LiveWindowSince        *time.Time
@@ -170,6 +175,8 @@ type snapshot struct {
 	LiveAutoConsent        bool                 `json:"liveAutoConsent"`
 	LiveLocationJoined     bool                 `json:"liveLocationJoined"`
 	LiveLocationEligible   bool                 `json:"liveLocationEligible"`
+	ReadyPlayerIDs         *[]string            `json:"readyPlayerIds,omitempty"`
+	LiveWindowID           string               `json:"liveWindowId,omitempty"`
 	ConnectedPlayerIDs     *[]string            `json:"connectedPlayerIds,omitempty"`
 	PublicLocationConsent  bool                 `json:"publicLocationConsent"`
 	LocationConsent        bool                 `json:"locationConsent"`
@@ -246,20 +253,38 @@ func (g *room) view(viewer player, now time.Time, catalog []task, evidence map[s
 		Players: g.Players, Announcements: slices.Clone(g.Announcements), Scores: g.tally(), Result: g.Result,
 		Tasks: []taskView{}, Submissions: []submissionView{}, Captures: []capture{},
 	}
+	if g.Status == waiting {
+		ids := []string{}
+		for _, p := range g.Players {
+			if p.Active && g.Ready[p.ID] {
+				ids = append(ids, p.ID)
+			}
+		}
+		state.ReadyPlayerIDs = &ids
+	}
 	for index := range state.Announcements {
 		entry := &state.Announcements[index]
 		entry.PacketClaimed = g.PacketClaims[entry.ID][viewer.ID]
 	}
 	addTask := func(card task) {
 		if viewer.Role == gm || g.Published[card.ID] {
+			hint := g.UnlockedHints[viewer.ID][card.ID]
+			configuredHint := g.taskHint(card.ID)
+			if viewer.Role == gm {
+				hint = configuredHint
+			}
 			state.Tasks = append(state.Tasks, taskView{task: card, Published: g.Published[card.ID], Claimed: g.Claims[viewer.ID][card.ID],
-				Eligible: g.eligible(viewer.ID, card.ID), Expired: g.Expired[card.ID]})
+				Eligible: g.eligible(viewer.ID, card.ID), Expired: g.Expired[card.ID], HintAvailable: configuredHint != "", Hint: hint})
 		}
 	}
 	seen := make(map[string]bool)
 	for _, card := range catalog {
-		if _, ok := g.TaskConfigs[card.ID]; ok {
+		if config, ok := g.TaskConfigs[card.ID]; ok {
+			estimate := card.EstimatedMinutes
 			card, _ = g.effectiveTask(card.ID, nil)
+			if config.EstimatedMinutes == nil {
+				card.EstimatedMinutes = estimate
+			}
 		}
 		seen[card.ID] = true
 		addTask(card)
@@ -299,21 +324,15 @@ func (g *room) advance(now time.Time) bool {
 		return true
 	}
 	locationChanged := g.advanceLiveWindow(now)
-	return g.advanceTasksAndZones(now) || locationChanged
+	positionsChanged := g.purgeExpiredPositions(now)
+	return g.advanceTasksAndZones(now) || locationChanged || positionsChanged
 }
 
 func (g *room) stopClock() {
 	g.closeTaskAndPurchaseReviews()
 	g.Deadline = nil
 	g.PausedFor = 0
-	g.Positions = nil
-	g.ZoneSamples = nil
-	g.LocationConsent = nil
-	g.PublicLocationConsent = nil
-	g.LiveAutoConsent = nil
-	g.LiveParticipation = nil
-	g.LiveWindowSince = nil
-	g.PenaltyLocationConsent = nil
+	g.clearLocationData()
 	for _, report := range g.Captures {
 		if report.Status == pending {
 			g.Status = settling
@@ -365,7 +384,9 @@ func (g *room) control(action string, now time.Time) error {
 				member.Role = ghost
 			}
 		}
+		g.Ready = nil
 		g.beginClock(now, time.Duration(g.DurationMinutes)*time.Minute)
+		g.advanceLiveWindow(now)
 	case "pause":
 		if g.Status != active {
 			return wrongPhase()
@@ -439,7 +460,7 @@ func (g *room) submit(playerID, taskID, id string) error {
 	if g.Status != active {
 		return wrongPhase()
 	}
-	if !g.Claims[playerID][taskID] || g.Expired[taskID] || !g.eligible(playerID, taskID) {
+	if !g.Published[taskID] || !g.Claims[playerID][taskID] || g.Expired[taskID] || !g.eligible(playerID, taskID) {
 		return failure(409, "unclaimed_task", "请先领取这张任务卡。")
 	}
 	for _, record := range g.Submissions {

@@ -1,0 +1,206 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="theme-color" content="#091e22">
+  <meta name="description" content="鬼抓人 Ghost Tag，一场 2 到 50 人的城市实景追逐赛。先在街区里试玩，再挑任务、组局或加入朋友的房间。">
+  <meta property="og:title" content="鬼抓人 Ghost Tag · 城市实景追逐赛">
+  <meta property="og:description" content="抓到一人，全局结束。没人被抓，就看哪队的任务分高。">
+  <meta property="og:type" content="website">
+  <meta property="og:image" content="https://insetext.com/ghost/assets/chase.webp">
+  <meta property="og:image:alt" content="月色下的街区里，身穿红衣的玩家正从青绿色的鬼身边跑过。">
+  <meta property="og:url" content="https://insetext.com/ghost/">
+  <meta name="referrer" content="no-referrer">
+  <link rel="canonical" href="https://insetext.com/ghost/">
+  <title>鬼抓人 Ghost Tag · 城市实景追逐赛</title>
+  <link rel="icon" href="assets/ghost.svg">
+  <link rel="preload" as="image" href="assets/chase.webp">
+  <link rel="stylesheet" href="assets/site.css">
+  <script src="assets/catalog.js" defer></script>
+  <script src="assets/chase.js" defer></script>
+  <script src="assets/portal.js" defer></script>
+</head>
+<body>
+  <svg xmlns="http://www.w3.org/2000/svg" width="0" height="0" aria-hidden="true" class="icons">
+    <symbol id="ghost" viewBox="0 0 56 48"><path fill="currentColor" stroke="none" fill-rule="evenodd" d="M5 26c10 3 11-8 16-15C30-1 50 3 51 18c1 8-4 15 3 20-6 2-12-1-14-4-5 6-11 9-21 8l5-6C15 40 6 36 1 31c4 1 8 0 11-2zm29-11c-3-1-7 9-4 10s8-10 4-10m10 1c-3-1-7 9-4 10s8-10 4-10"/></symbol>
+    <symbol id="runner" viewBox="0 0 24 24"><circle cx="16.5" cy="4" r="2.2" fill="currentColor" stroke="none"/><path d="m6 11 3-4 5 1 2 4 5 1m-7-5-4 6 5 2-2 6m-4-5-2 2H2" stroke-width="2.55"/></symbol>
+    <symbol id="play" viewBox="0 0 24 24"><path fill="currentColor" stroke="none" d="M6 4.5a1.3 1.3 0 0 1 2-1l12 7.4c.9.5.9 1.7 0 2.2L8 20.5a1.3 1.3 0 0 1-2-1z"/></symbol>
+    <symbol id="download-icon" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5"/></symbol>
+    <symbol id="ticket" viewBox="0 0 24 24"><path d="M2 5h20v4a3 3 0 0 0 0 6v4H2v-4a3 3 0 0 0 0-6zM14 6v2m0 3v2m0 3v2"/></symbol>
+    <symbol id="right" viewBox="0 0 24 24"><path d="M3 12h18m-7-7 7 7-7 7"/></symbol>
+    <symbol id="external" viewBox="0 0 24 24"><path d="m5 19 14-14M6 5h13v13"/></symbol>
+    <symbol id="down" viewBox="0 0 24 24"><path d="m5 8 7 7 7-7"/></symbol>
+    <symbol id="close" viewBox="0 0 24 24"><path d="m5 5 14 14M5 19 19 5"/></symbol>
+    <symbol id="plus" viewBox="0 0 24 24"><path d="M5 12h14m-7-7v14"/></symbol>
+    <symbol id="check" viewBox="0 0 24 24"><path d="m4 12 5 5L20 6"/></symbol>
+    <symbol id="users" viewBox="0 0 24 24"><circle cx="9" cy="8" r="3.5"/><path d="M2 20c0-8 14-8 14 0m0-15c4 .5 4 6 0 6.7M18 15q4 1 4 5"/></symbol>
+    <symbol id="crosshair" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="2"/><path d="M12 1v5m0 12v5M1 12h5m12 0h5"/></symbol>
+    <symbol id="cards" viewBox="0 0 24 24"><rect x="8" y="5" width="13" height="17" rx="1.5"/><path d="m5 19-3-15 12-2m-2 8h5m-5 4h4"/></symbol>
+    <symbol id="shuffle" viewBox="0 0 24 24"><path d="M3 6h2c6 0 7 12 13 12h3m-4 4 4-4-4-4M3 18h2q2 0 4-3m5-6q2-3 4-3h3m-4-4 4 4-4 4"/></symbol>
+    <symbol id="menu" viewBox="0 0 24 24"><path d="M3 7h18M3 17h18"/></symbol>
+    <symbol id="search" viewBox="0 0 24 24"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></symbol>
+    <symbol id="android" viewBox="0 0 24 24"><path d="m5 4 2.5 4M19 4l-2.5 4"/><path d="M2 18a10 10 0 1 1 20 0zM8 12.5a1.2 1.2 0 1 0 0 2.4 1.2 1.2 0 1 0 0-2.4m8 0a1.2 1.2 0 1 0 0 2.4 1.2 1.2 0 1 0 0-2.4" fill="currentColor" fill-rule="evenodd" stroke="none"/></symbol>
+    <symbol id="desktop" viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M12 17v4m-4 0h8"/></symbol>
+    <symbol id="phone" viewBox="0 0 24 24"><rect x="5.5" y="2" width="13" height="20" rx="3"/><path d="M11 18.5h2"/></symbol>
+    <symbol id="arrowhead" viewBox="0 0 24 24"><path d="m8 5 7 7-7 7"/></symbol>
+  </svg>
+  <a class="skip" href="#main">跳到主要内容</a>
+  <header id="top">
+    <div class="nav-inner">
+      <a class="brand" href="#home" aria-label="鬼抓人首页"><svg class="mark" aria-hidden="true"><use href="#ghost"/></svg><span>GHOST TAG</span></a>
+      <nav id="nav" aria-label="主导航">
+        <a href="#home" aria-current="location">首页</a><a href="#rules">玩法介绍</a><a href="#tasks">任务图鉴</a><a href="#preset">组局预设</a>
+      </nav>
+      <div class="tools">
+        <button class="sound icon-button" id="sound" aria-label="开启音效" aria-pressed="false" title="开启音效"><span></span><span></span><span></span><span></span><span></span></button>
+        <a class="get-app" href="#download"><svg><use href="#download-icon"/></svg>下载客户端</a>
+        <button class="icon-button mobile-toggle" aria-expanded="false" aria-controls="nav" aria-label="打开导航"><svg><use href="#menu"/></svg></button>
+      </div>
+    </div>
+  </header>
+  <main id="main">
+    <section class="poster" id="home" aria-label="鬼抓人互动海报">
+      <div class="art">
+        <img src="assets/chase.webp" width="1774" height="887" alt="夜色里，橙衣跑者回头，月光下的鬼正追上来。" fetchpriority="high">
+        <div class="wind" aria-hidden="true"></div>
+        <div class="pin specter">
+          <button class="target" aria-expanded="false" aria-controls="ghost-note" aria-label="认识鬼队"><svg><use href="#plus"/></svg></button>
+          <div id="ghost-note" hidden class="pin-note"><strong>鬼队</strong><p>抓到一人，主持人确认后立即获胜。</p><button class="text-button" data-play="ghost">以鬼队试玩 <svg><use href="#right"/></svg></button></div>
+        </div>
+        <div class="pin sprinter">
+          <button class="target" aria-expanded="false" aria-controls="human-note" aria-label="认识人类"><svg><use href="#plus"/></svg></button>
+          <div id="human-note" hidden class="pin-note"><strong>人类</strong><p>避开鬼队，完成任务。撑到最后还要比分。</p><button class="text-button" data-play="human">以人类试玩 <svg><use href="#right"/></svg></button></div>
+        </div>
+      </div>
+      <div class="hero-copy">
+        <h1><img alt="鬼抓人" src="assets/title.webp" width="1982" height="793" fetchpriority="high"></h1>
+        <p class="tagline">把整座城市变成你的追逐场。</p>
+        <div class="hero-actions">
+          <button class="action primary" data-play="human"><svg><use href="#play"/></svg>试玩一局</button>
+          <button class="action outline" id="join"><svg><use href="#ticket"/></svg>加入房间</button>
+        </div>
+      </div>
+      <div class="poster-bottom">
+        <div class="facts"><span><svg><use href="#users"/></svg>2–50 人</span><i></i><span><svg><use href="#crosshair"/></svg>实景追逐</span><i></i><span><svg><use href="#cards"/></svg>52 张任务卡</span></div>
+        <a class="explore" href="#rules">向下探索<svg><use href="#down"/></svg></a>
+      </div>
+    </section>
+    <section id="rules" class="section rules">
+      <div class="wrap rule-layout">
+        <div class="rule-copy">
+          <h2>一场追逐，两种胜法</h2>
+          <p>主持人在 Mac 上建房。玩家用手机输入六位房间码，开赛时随机分成两队，阵营全员可见。</p>
+          <div class="role-switch" role="group" aria-label="查看阵营玩法">
+            <button data-role="human" aria-pressed="true"><svg><use href="#runner"/></svg>人类</button>
+            <button data-role="ghost" aria-pressed="false"><svg><use href="#ghost"/></svg>鬼队</button>
+          </div>
+          <div class="role-text" aria-live="polite">
+            <h3 id="role-title">躲过追捕，还得赢下比分。</h3>
+            <p id="role-detail">领取任务，提交文字或附上照片。主持人审核通过后，个人得分计入队伍。买卡花掉的积分也会从队伍总分里扣除。</p>
+          </div>
+          <button class="text-button role-play" data-play="human"><span>以人类试玩</span><svg><use href="#right"/></svg></button>
+        </div>
+        <div class="map-poster">
+          <img alt="试玩街区，九个路口连接灯火通明的老城" src="assets/district.webp" loading="lazy" width="1254" height="1254">
+          <svg class="routes" viewBox="0 0 100 100" aria-hidden="true"><path d="M19.5 18.8V50H50V82.3H80" class="human-route"/><path d="M80 18.8V50H50" class="ghost-route"/></svg>
+          <span class="map-marker map-human"><svg><use href="#runner"/></svg></span>
+          <span class="map-marker map-ghost"><svg><use href="#ghost"/></svg></span>
+          <button data-play="human" id="map-play" class="map-play"><svg><use href="#play"/></svg>走进试玩街区</button>
+        </div>
+      </div>
+      <div class="wrap rule-faq">
+        <details><summary>时间到，抓捕还在审核怎么办？<svg><use href="#plus"/></svg></summary><p>到点或提前结束时，积分冻结，停止接收新提交。先核查截止前的抓捕报告。任意一条成立，鬼队立即获胜。全部驳回或无人上报，按两队总分决胜，同分平局。</p></details>
+        <details><summary>谁能看见我的位置？<svg><use href="#plus"/></svg></summary><p>定位默认关闭。开启自动共享后，平时每 30 秒仅向主持人回传。全场共享开启且你在名单中时，自动加入后约每 5 秒向两队和主持人更新。也能只手动加入本次，或随时停止共享。网页试玩只使用虚构路口。</p></details>
+        <details><summary>第一次组局，需要准备什么？<svg><use href="#plus"/></svg></summary><p>准备一台 Mac、至少两部装有玩家端的手机和同一个可用的服务端。先约定活动范围、集合点和抓捕判定方式。在开放的安全区域游戏，拍照避开路人、车牌和证件。</p></details>
+      </div>
+    </section>
+    <section id="tasks" class="section missions">
+      <div class="wrap">
+        <div class="section-line"><h2>城市任务图鉴</h2><button class="text-button" id="shuffle"><svg><use href="#shuffle"/></svg>随机抽一张</button></div>
+        <div class="library">
+          <div class="index">
+            <div class="filters">
+              <label class="search"><svg><use href="#search"/></svg><input type="search" placeholder="搜索 52 张任务卡" id="search-field" aria-label="搜索任务"></label>
+              <label class="select"><select id="category" aria-label="按类别筛选"><option value="">全部类别</option></select><svg><use href="#down"/></svg></label>
+            </div>
+            <div id="task-list" class="task-list" role="group" aria-label="任务列表"></div>
+          </div>
+          <article class="ticket" id="ticket-card" aria-live="polite">
+            <div class="ticket-head"><strong id="task-category"></strong><span id="task-number"></span></div>
+            <h3 id="task-title"></h3><p id="task-prompt"></p>
+            <div class="ticket-foot">
+              <b id="task-points"></b>
+              <button class="action ink" id="select-task"><svg><use href="#plus"/></svg><span>加入预设</span></button>
+            </div>
+          </article>
+          <div id="no-match" hidden><p>没有匹配的任务。</p><button id="reset-search" class="text-button">清除筛选</button></div>
+        </div>
+        <a class="to-plan" href="#preset"><span id="selected-count"></span><span>查看组局预设 <svg><use href="#right"/></svg></span></a>
+      </div>
+    </section>
+    <section id="preset" class="section preset">
+      <div class="wrap">
+        <h2>下一局，你来组</h2>
+        <p class="lead">挑一套开场任务，或从图鉴里自己配。预设可导入新版 Mac 主持台。</p>
+        <div class="kits" role="group" aria-label="开场方案"></div>
+        <form id="plan" class="plan">
+          <div class="fields">
+            <label>预设名称<input id="plan-name" required maxlength="60" autocomplete="off"></label>
+            <div class="paired">
+              <label>时长（分钟）<input id="duration" type="number" inputmode="numeric" min="1" max="720" required></label>
+              <label>鬼队人数<input id="ghosts" type="number" inputmode="numeric" min="1" max="49" required></label>
+            </div>
+            <label>位置共享<select id="sharing"><option value="manual">主持人手动发起</option><option value="automatic">开赛时自动发起</option><option value="off">关闭位置共享</option></select></label>
+            <p id="plan-hint" class="hint"></p>
+          </div>
+          <div class="selection">
+            <div class="selection-title"><h3>开场任务 <span id="plan-total"></span></h3><a class="text-button" href="#tasks">选任务 <svg><use href="#plus"/></svg></a></div>
+            <ul id="picked"></ul>
+            <div class="plan-tools"><button class="action primary" type="submit"><svg><use href="#download-icon"/></svg>导出预设</button>
+            <button class="text-button" id="import-plan" type="button">导入预设</button><input type="file" id="file" hidden accept="application/json,.json"></div>
+            <p id="plan-state" role="status" class="hint"></p>
+            <button class="text-button" id="restore-plan" type="button" hidden>恢复上一份预设</button>
+          </div>
+        </form>
+        <details class="preset-help"><summary>怎么把预设带到下一局？<svg><use href="#plus"/></svg></summary><p>导出 JSON，发给主持人。在 Mac 主持台 0.2.7 的「创建新房间」导入，预览后建房。需要配套新版服务端。公开版 0.2.7 可参考任务清单，在主持台手动选题。预设不包含玩家、位置或房间密钥。</p></details>
+      </div>
+    </section>
+    <section id="download" class="section downloads">
+      <div class="wrap">
+        <h2>下载客户端</h2>
+        <div class="release-list">
+          <a href="https://github.com/skyteam731/ghost-tag/releases/download/v0.2.7/GhostTag-Android-0.2.7-test.apk"><svg><use href="#android"/></svg><b>Android 玩家端</b><span>Android 12+ · 0.2.7 测试版</span><strong>下载 APK <svg><use href="#download-icon"/></svg></strong></a>
+          <a href="https://github.com/skyteam731/ghost-tag/releases/download/v0.2.7/GhostTagGM-macOS-0.2.7.zip"><svg><use href="#desktop"/></svg><b>macOS 主持台</b><span>macOS 13+ · 0.2.7 未公证测试版</span><strong>下载 ZIP <svg><use href="#download-icon"/></svg></strong></a>
+          <a href="https://github.com/skyteam731/ghost-tag/tree/main/apple/iOS"><svg><use href="#phone"/></svg><b>iPhone 玩家端</b><span>iOS 16+ · 需用 Xcode 自行构建</span><strong>查看源码 <svg><use href="#external"/></svg></strong></a>
+        </div>
+        <div class="resources"><a href="https://github.com/skyteam731/ghost-tag/releases/latest">全部发布文件 <svg><use href="#external"/></svg></a><a href="https://github.com/skyteam731/ghost-tag#readme">服务端部署指南 <svg><use href="#external"/></svg></a></div>
+      </div>
+    </section>
+  </main>
+  <footer><div class="wrap"><a href="#home" class="brand"><svg class="mark"><use href="#ghost"/></svg>GHOST TAG</a><a href="https://github.com/skyteam731/ghost-tag">GitHub <svg><use href="#external"/></svg></a><a href="#home">回到顶部 <svg class="up"><use href="#down"/></svg></a></div></footer>
+  <dialog id="join-dialog" aria-labelledby="join-title">
+    <button class="icon-button dismiss" data-close aria-label="关闭"><svg><use href="#close"/></svg></button>
+    <h2 id="join-title">加入房间</h2>
+    <form id="invite">
+      <label>六位房间码或邀请链接<input type="text" id="room-code" autofocus maxlength="160" autocomplete="off" placeholder="输入房间码" autocapitalize="characters" spellcheck="false"></label>
+      <p class="hint" id="join-hint" role="status">用官方服务器的玩家端打开，再填写昵称入场。</p>
+      <button type="submit" class="action primary">打开玩家端 <svg><use href="#external"/></svg></button>
+    </form>
+    <a href="#download" data-close class="text-button">还没安装？查看下载 <svg><use href="#right"/></svg></a>
+    <p class="hint">自建服务器请在玩家端填写主持人提供的地址和房间码。</p>
+  </dialog>
+  <dialog id="demo" aria-labelledby="demo-title">
+    <div class="game-head"><h2 id="demo-title" tabindex="-1">街区试玩</h2><button class="icon-button" data-close aria-label="退出试玩"><svg><use href="#close"/></svg></button></div>
+    <div class="game-grid">
+      <div class="board" aria-label="试玩街区"><svg id="trails" viewBox="0 0 100 100" aria-hidden="true"></svg><div id="crossings"></div></div>
+      <div class="console">
+        <div class="score"><span>人类 <b id="score-human">0</b></span><time id="clock">04:00</time><span><b id="score-ghost">0</b> 鬼队</span></div>
+        <div id="turn" aria-live="polite"></div>
+        <button id="switch-side" class="text-button">换阵营重玩</button>
+      </div>
+    </div>
+  </dialog>
+  <div id="toast" role="status"></div>
+</body>
+</html>

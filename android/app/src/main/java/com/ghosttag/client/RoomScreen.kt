@@ -206,27 +206,37 @@ private fun GameTab(
     var allTodos by rememberSaveable { mutableStateOf(false) }
     val tasks = room.tasks.associateBy(GameTask::id)
     val reviews = room.reviews.associateBy(Review::id)
-    val taskReviews = room.reviews.filter { it.kind == "task" }.groupBy(Review::taskId)
+    val taskReviewEntries = room.reviews.filter { it.kind == "task" }
+    val taskReviews = taskReviewEntries.groupBy(Review::taskId)
+    val pending = taskReviewEntries.filter { it.status == "pending" }
+    val recommendedTask = if (room.viewerCanPlay()) {
+        room.tasks.filter { task ->
+            task.published && task.eligible && !task.expired &&
+                taskReviews[task.id].orEmpty().none { it.status == "approved" || it.status == "pending" }
+        }.minWithOrNull(compareBy({ !it.claimed }, { it.estimatedMinutes ?: Int.MAX_VALUE }))
+    } else null
     val localTaskIds = state.localDrafts.mapNotNull(ReviewDraft::taskId).toSet()
     val actionable = room.todos.filter { todo ->
         when (todo.kind) {
-            "task" -> tasks[todo.targetId]?.let { it.eligible && !it.expired && it.id !in localTaskIds } == true &&
+            "task" -> tasks[todo.targetId]?.let { it != recommendedTask && it.eligible && !it.expired && it.id !in localTaskIds } == true &&
                 room.viewerCanPlay() && taskReviews[todo.targetId].orEmpty().none { it.status in setOf("approved", "pending", "draft", "rejected") }
             "review" -> reviews[todo.targetId]?.let { review ->
                 val task = tasks[review.taskId]
                 review.status in setOf("draft", "rejected") && review.taskId !in localTaskIds &&
+                    (recommendedTask == null || review.taskId != recommendedTask.id) &&
                     (task == null || (task.eligible && !task.expired)) && room.viewerCanPlay()
             } == true
             "location" -> room.canSendLocations() && if (todo.targetId == "sharing") {
-                room.locationSharing.enabled && !room.liveLocationJoined && !room.liveAutoConsent && !room.locationConsent &&
+                !room.locationSharing.sharingDisabled && room.locationSharing.enabled &&
+                    !room.liveLocationJoined && !room.liveAutoConsent && !room.locationConsent &&
                     (!room.locationSharing.publicActive || room.liveLocationEligible)
             } else room.penalties.any { it.id == todo.targetId && it.status == "active" }
             else -> false
         }
     }
     val localTodos = state.localDrafts.filter { draft ->
-        room.phase in setOf(Phase.ACTIVE, Phase.PAUSED) && (draft.taskId == null ||
-            tasks[draft.taskId]?.let { it.eligible && !it.expired } == true)
+        room.phase in setOf(Phase.ACTIVE, Phase.PAUSED) &&
+            (draft.taskId == null || tasks[draft.taskId]?.let { it != recommendedTask && it.eligible && !it.expired } == true)
     }.associateBy { "local-${it.key}" }
     val sortedTodos = (actionable + localTodos.map { (id, draft) ->
         Todo(id, "local", draft.title, "继续编辑本机草稿", null, 96)
@@ -239,8 +249,13 @@ private fun GameTab(
         }
     LazyColumn(modifier.fillMaxWidth(), contentPadding = ContentPadding, verticalArrangement = Arrangement.spacedBy(14.dp)) {
         item { GameBoard(room, state) }
-        item { SecondaryAction("消息记录", onHistory, Modifier.fillMaxWidth()) }
         if (state.syncProblem != null || state.actionError != null || state.success != null) item { CommonFeedback(state) }
+        if (room.viewer.active && room.phase != Phase.ENDED) {
+            item {
+                NextStep(room, recommendedTask, pending, state, model, navigate)
+            }
+        }
+        item { SecondaryAction("消息记录", onHistory, Modifier.fillMaxWidth()) }
         room.result?.let { result -> item { ResultCard(room, result) } }
         item {
             GameCard {
@@ -295,6 +310,75 @@ private fun GameTab(
         if (room.notices.isEmpty()) item { EmptyText("暂时没有公告。") }
         items(room.notices.asReversed(), key = { it.id }) { notice ->
             NoticeCard(room, notice, state, model)
+        }
+    }
+}
+
+@Composable
+private fun NextStep(
+    room: Room, task: GameTask?, pending: List<Review>, state: PlayerState, model: PlayerModel,
+    navigate: (String, String?) -> Unit
+) {
+    GameCard {
+        val readyPlayerIds = room.readyPlayerIds
+        SectionTitle(if (room.phase == Phase.WAITING && readyPlayerIds != null) "赛前准备" else "接下来")
+        when (room.phase) {
+            Phase.WAITING -> {
+                if (readyPlayerIds == null) {
+                    Text("主持人开局后会分配阵营。现在可以确认自己的昵称，并留意下方公告。")
+                } else {
+                    val activePlayers = room.players.filter { it.active && it.role != Role.GM }
+                    val readyCount = activePlayers.count { it.id in readyPlayerIds }
+                    Text("已准备 $readyCount 人 · 在房 ${activePlayers.size} 人", style = MaterialTheme.typography.titleMedium)
+                    if (room.viewer.role != Role.GM) {
+                        val isReady = room.viewer.id in readyPlayerIds
+                        val updating = state.busy == UPDATING_READY
+                        PrimaryAction(
+                            if (updating) UPDATING_READY else if (isReady) "取消准备" else "我准备好了",
+                            { model.setReady(!isReady) },
+                            Modifier.fillMaxWidth(), enabled = state.busy == null && !state.sessionUnavailable, busy = updating
+                        )
+                    }
+                }
+                SecondaryAction("查看房间成员", { navigate("PLAYERS", null) }, Modifier.fillMaxWidth())
+            }
+            Phase.PAUSED -> {
+                Text("可以先读任务说明、准备凭证。主持人恢复比赛后，可领取任务并提交审核。")
+                SecondaryAction("查看任务", { navigate("TASKS", null) }, Modifier.fillMaxWidth())
+            }
+            Phase.SETTLING -> Text("主持人正在核查抓捕报告。赛果公布后会显示在这里。")
+            Phase.ACTIVE -> {
+                if (pending.isNotEmpty()) {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Tag("已送审")
+                        Text("${pending.size} 项任务等待主持人审核", modifier = Modifier.weight(1f),
+                            style = MaterialTheme.typography.bodyMedium)
+                    }
+                }
+                if (task != null) {
+                    Text(task.title, style = MaterialTheme.typography.titleMedium)
+                    val reward = task.rewardCardId?.let { cardId -> room.cards.firstOrNull { it.id == cardId }?.title ?: "卡片" }
+                        ?: "${task.points} 分"
+                    val metadata = listOfNotNull("奖励 $reward", task.estimatedMinutes?.let { "预计 $it 分钟" })
+                    Text(metadata.joinToString(" · "), color = QuietInk, style = MaterialTheme.typography.bodyMedium)
+                    val openTask = { navigate("TASKS", task.id) }
+                    if (task.claimed) {
+                        Text("已领取。完成任务后，填写凭证并提交审核。")
+                        PrimaryAction("继续任务", openTask, Modifier.fillMaxWidth())
+                    } else {
+                        PrimaryAction("领取任务", { model.claim(task) }, Modifier.fillMaxWidth(),
+                            enabled = state.busy == null && state.syncProblem == null)
+                        SecondaryAction("查看任务说明", openTask, Modifier.fillMaxWidth())
+                    }
+                } else {
+                    Text(if (pending.isEmpty()) "目前没有可参加的任务，请留意主持人公告。" else "你可以先查看审核进度，或留意新的任务。")
+                }
+                if (pending.isNotEmpty()) {
+                    SecondaryAction("查看审核", { navigate("REVIEW", pending.singleOrNull()?.id) }, Modifier.fillMaxWidth())
+                }
+            }
+            Phase.ENDED -> Unit
         }
     }
 }
@@ -397,6 +481,7 @@ private fun ResultCard(room: Room, result: GameResult) {
 
 @Composable
 private fun PlayersTab(modifier: Modifier, room: Room, state: PlayerState, model: PlayerModel, onLeave: () -> Unit) {
+    val readyPlayerIds = room.readyPlayerIds.takeIf { room.phase == Phase.WAITING }
     LazyColumn(modifier.fillMaxWidth(), contentPadding = ContentPadding, verticalArrangement = Arrangement.spacedBy(12.dp)) {
         if (state.syncProblem != null || state.actionError != null || state.success != null) item { CommonFeedback(state) }
         item { NotificationSettings(model) }
@@ -409,7 +494,11 @@ private fun PlayersTab(modifier: Modifier, room: Room, state: PlayerState, model
                             Text("${player.score} 分", color = QuietInk, style = MaterialTheme.typography.bodyMedium)
                         }
                     }
-                    RoleTag(player.role, player.active)
+                    if (readyPlayerIds != null && player.active && player.role != Role.GM) {
+                        if (player.id in readyPlayerIds) Tag("已准备") else Tag("未准备", CanvasWhite, QuietInk)
+                    } else {
+                        RoleTag(player.role, player.active)
+                    }
                 }
             }
         }

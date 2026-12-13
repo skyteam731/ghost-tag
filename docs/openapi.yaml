@@ -81,7 +81,7 @@ paths:
     get:
       tags: [房间]
       summary: 获取当前视角的房间快照
-      description: 玩家可查看已发布的任务和自己的审核状态。主持人可查看全部任务和已提交的审核记录。草稿仅本人可见，位置按同意状态和队伍筛选。
+      description: 玩家可查看已发布的任务和自己的审核状态。主持人可查看全部任务和已提交的审核记录。草稿仅本人可见，位置按共享模式、阶段、参与名单和本人授权筛选。仅向主持人回传的样本不会出现在其他玩家快照中。
       operationId: getRoom
       responses:
         '200':
@@ -364,6 +364,34 @@ paths:
         default:
           $ref: '#/components/responses/Error'
 
+  /rooms/{code}/v2/tasks/{id}/hint:
+    parameters:
+      - $ref: '#/components/parameters/RoomCode'
+      - $ref: '#/components/parameters/V2Id'
+    post:
+      tags: [任务]
+      summary: 使用一张已持有的提示卡
+      description: 比赛进行时，玩家可为已领取且尚可完成的任务解锁一次提示。扣除一张指定的可用提示卡，本次操作不扣分。再次请求同一任务不重复消耗。提示正文仅在主持人与已解锁玩家的任务快照中出现。
+      operationId: unlockTaskHintV2
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [cardId]
+              properties:
+                cardId:
+                  type: string
+      responses:
+        '200':
+          $ref: '#/components/responses/Ok'
+        default:
+          $ref: '#/components/responses/Error'
+
   /rooms/{code}/v2/tasks/publish-batch:
     parameters:
       - $ref: '#/components/parameters/RoomCode'
@@ -512,6 +540,7 @@ paths:
       summary: 主持人处理一条待审记录
       description: |
         抓捕确认发送 confirm，任务、购买和分数审核通过发送 approve，驳回发送 reject。
+        支持此契约的客户端应回传快照中的 expectedRevision。曾编辑的凭证必须提供匹配版本，过期或缺少版本返回 409。
         结算期间可继续核查已经受理的抓捕，确认后鬼队获胜。任务与购买审核通过可发放对应奖励或卡片。
       operationId: decideReviewV2
       parameters:
@@ -533,6 +562,13 @@ paths:
       summary: 读取重新编码的私有凭证照片
       description: 提交者与主持人可读取已提交的照片，草稿照片仅本人可读取。终局后清除文字凭证和照片。
       operationId: getReviewPhotoV2
+      parameters:
+        - in: query
+          name: revision
+          description: 传入审核快照中的版本时，仅返回该版本附件。凭证已更新时返回 409。
+          schema:
+            type: integer
+            minimum: 0
       responses:
         '200':
           description: JPEG 照片。
@@ -1109,6 +1145,16 @@ components:
           format: date-time
         durationMinutes:
           type: integer
+        estimatedMinutes:
+          type: integer
+          minimum: 1
+          maximum: 180
+        hintAvailable:
+          type: boolean
+          description: 任务配置了可解锁提示。
+        hint:
+          type: string
+          description: 主持人看到当前提示。已解锁玩家看到使用卡片时的提示内容。
         rewardCardId:
           type: string
         penalty:
@@ -1306,6 +1352,15 @@ components:
           $ref: '#/components/schemas/ZoneRule'
         published:
           type: boolean
+        estimatedMinutes:
+          type: integer
+          minimum: 0
+          maximum: 180
+          description: 仅作预计用时展示。传 0 清除，省略保留。
+        hint:
+          type: string
+          maxLength: 400
+          description: 提示正文。空字符串清除，省略保留。
 
     MarketplaceCardConfig:
       type: object
@@ -1329,6 +1384,10 @@ components:
         status:
           type: string
           enum: [available, waitlist, blocked]
+        effect:
+          type: string
+          enum: ["", taskHint]
+          description: taskHint 表示任务提示卡。空字符串取消效果，省略保留。
 
     MarketplaceCard:
       allOf:
@@ -1458,6 +1517,10 @@ components:
         note:
           type: string
           maxLength: 250
+        expectedRevision:
+          type: integer
+          minimum: 0
+          description: 审核快照版本。省略时只允许处理尚未编辑的记录。
 
     ReviewRecord:
       type: object
@@ -1489,6 +1552,10 @@ components:
           type: boolean
         delta:
           type: integer
+        revision:
+          type: integer
+          minimum: 0
+          description: 审核内容版本。旧服务器可能省略。
 
     TodoItem:
       type: object

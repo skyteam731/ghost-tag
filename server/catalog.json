@@ -4,42 +4,48 @@
     "title": "砖缝的节拍",
     "category": "城市观察",
     "prompt": "从眼前的砖缝、地砖或纸上图案里找一段重复，写出它的排列顺序。",
-    "points": 1
+    "points": 1,
+    "estimatedMinutes": 2
   },
   {
     "id": "t02",
     "title": "北京灰调色盘",
     "category": "城市观察",
     "prompt": "给眼前一件灰色物品起个色名，再写下它是偏冷、偏暖还是中性。",
-    "points": 1
+    "points": 1,
+    "estimatedMinutes": 2
   },
   {
     "id": "t03",
     "title": "玻璃里的天色",
     "category": "城市观察",
     "prompt": "观察可见玻璃上的光色，或者手边光滑物体的光泽，写下一处和物体本色不同的地方。",
-    "points": 1
+    "points": 1,
+    "estimatedMinutes": 2
   },
   {
     "id": "t04",
     "title": "两种屋檐",
     "category": "城市观察",
     "prompt": "回想北京街巷的斜屋檐和平屋顶，写出你见过或能想象的一处轮廓差异，再给其中一个画面配一句说明。",
-    "points": 2
+    "points": 2,
+    "estimatedMinutes": 4
   },
   {
     "id": "t05",
     "title": "方圆搭档",
     "category": "城市观察",
     "prompt": "在当前视野或手边物品中找出一圆一方，分别写出它们可能发挥的作用。",
-    "points": 2
+    "points": 2,
+    "estimatedMinutes": 3
   },
   {
     "id": "t06",
     "title": "墙上的时间",
     "category": "城市观察",
     "prompt": "在手边物品或可见墙面上选一处褪色、划痕或补丁，描述痕迹并写出一种可能成因。",
-    "points": 2
+    "points": 2,
+    "estimatedMinutes": 3
   },
   {
     "id": "t07",

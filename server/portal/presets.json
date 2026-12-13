@@ -1,0 +1,26 @@
+[
+  {
+    "version": 1,
+    "name": "街角快闪",
+    "durationMinutes": 15,
+    "ghostCount": 1,
+    "locationMode": "manual",
+    "taskIds": ["t01", "t03", "t12", "t17", "t32", "t40"]
+  },
+  {
+    "version": 1,
+    "name": "自然漫游",
+    "durationMinutes": 35,
+    "ghostCount": 2,
+    "locationMode": "off",
+    "taskIds": ["t10", "t11", "t12", "t13", "t14", "t15", "t16", "t26"]
+  },
+  {
+    "version": 1,
+    "name": "夜色追逐",
+    "durationMinutes": 60,
+    "ghostCount": 3,
+    "locationMode": "automatic",
+    "taskIds": ["t04", "t06", "t07", "t18", "t26", "t32", "t34", "t35", "t40", "t42", "t43", "t45"]
+  }
+]

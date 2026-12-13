@@ -106,12 +106,18 @@ struct PlayerInvitation: Equatable {
 
     static func code(from url: URL) -> String? {
         guard let parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
-              parts.user == nil, parts.password == nil, parts.port == nil, parts.fragment == nil else { return nil }
+              parts.user == nil, parts.password == nil, parts.port == nil else { return nil }
+        let portal = parts.scheme?.lowercased() == "https" && parts.host?.lowercased() == "insetext.com"
+            && ["/ghost", "/ghost/"].contains(parts.path)
+        if portal, parts.query == nil, let fragment = parts.fragment, fragment.hasPrefix("join=") {
+            return roomCode(String(fragment.dropFirst(5)))
+        }
+        guard parts.fragment == nil else { return nil }
         let custom = parts.scheme?.lowercased() == "ghosttag" && parts.host?.lowercased() == "join"
             && (parts.path.isEmpty || parts.path == "/")
         let web = parts.scheme?.lowercased() == "https" && parts.host?.lowercased() == "ghost.insetext.com"
             && parts.path == "/join"
-        guard custom || web, let items = parts.queryItems, items.count == 1, items[0].name == "room",
+        guard custom || web || portal, let items = parts.queryItems, items.count == 1, items[0].name == "room",
               let value = items[0].value else { return nil }
         return roomCode(value)
     }
@@ -131,6 +137,9 @@ struct ConnectionView: View {
     @State private var ghosts = 1
     @State private var create = true
     @State private var showServer = false
+    #if os(macOS)
+    @State private var preset: OpeningPreset?
+    #endif
 
     var body: some View {
         RoomScroll(width: 550) {
@@ -167,6 +176,7 @@ struct ConnectionView: View {
         .padding(.top, 16)
     }
 
+    #if os(macOS)
     private var gmForm: some View {
         Panel {
             Picker("房间操作", selection: $create) {
@@ -182,6 +192,8 @@ struct ConnectionView: View {
                     .textFieldStyle(.roundedBorder).accessibilityLabel("主持密钥")
             }
             if create {
+                OpeningPresetView(preset: $preset, name: $name, minutes: $minutes, ghosts: $ghosts)
+                    .disabled(session.busy)
                 entry("房间名称", placeholder: "为这局游戏命名", value: $name)
                 numericEntry("游戏时长（分钟）", value: $minutes, range: 1...720)
                 numericEntry("鬼的数量", value: $ghosts, range: 1...49)
@@ -191,7 +203,10 @@ struct ConnectionView: View {
             SessionFeedback(session: session)
             Button(create ? "创建房间" : "打开房间") {
                 Task {
-                    if create { await session.create(host: host, secret: secret, name: name, minutes: minutes, ghosts: ghosts) }
+                    if create {
+                        await session.create(host: host, secret: secret, name: name, minutes: minutes, ghosts: ghosts,
+                                             preset: preset?.payload)
+                    }
                     else { await session.open(host: host, code: code, secret: secret) }
                 }
             }
@@ -203,6 +218,8 @@ struct ConnectionView: View {
                           || !(1...720).contains(minutes) || !(1...49).contains(ghosts) : code.trimmed.isEmpty))
         }
     }
+
+    #endif
 
     private var playerForm: some View {
         Panel {

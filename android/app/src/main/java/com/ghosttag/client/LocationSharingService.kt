@@ -22,10 +22,12 @@ import java.util.UUID
 import kotlin.coroutines.resume
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -96,9 +98,9 @@ internal enum class LiveReportMode(val wireValue: String, val intervalMillis: Lo
     PUBLIC("live", 5_000L), HOST_ONLY("background", 30_000L)
 }
 
-internal fun Room.liveReportMode(): LiveReportMode? = when {
-    !locationSharing.liveTracking || !canSendLocations() -> null
-    locationSharing.publicActive && liveLocationJoined && liveLocationEligible -> LiveReportMode.PUBLIC
+internal fun Room.liveReportMode(windowExitPending: Boolean = false): LiveReportMode? = when {
+    !locationSharing.liveTracking || !canSendMapLocations() -> null
+    locationSharing.publicActive && liveLocationJoined && liveLocationEligible -> LiveReportMode.PUBLIC.takeUnless { windowExitPending }
     liveAutoConsent -> LiveReportMode.HOST_ONLY
     else -> null
 }
@@ -106,6 +108,7 @@ internal fun Room.liveReportMode(): LiveReportMode? = when {
 private data class LiveTrackingPolicy(
     val session: Session,
     val mode: LiveReportMode?,
+    val windowId: String?,
     val revision: Long,
     val serverNow: Instant,
     val refreshAt: Long
@@ -188,7 +191,8 @@ class LocationSharingService : Service() {
                 val room = api.room(session)
                 val allowed = if (penalty) room.phase == Phase.ACTIVE && room.penaltyLocationConsent &&
                     room.penalties.any { it.status == "active" }
-                else !room.locationSharing.liveTracking && room.locationSharing.enabled && room.locationConsent
+                else !room.locationSharing.liveTracking && !room.locationSharing.sharingDisabled &&
+                    room.locationSharing.enabled && room.locationConsent
                 if (!room.canSendLocations() || !allowed) break
                 val interval = if (penalty) 6_000L else room.locationSharing.intervalMinutes * 60_000L
                 val currentTime = SystemClock.elapsedRealtime()
@@ -242,13 +246,7 @@ class LocationSharingService : Service() {
                 lastMode = mode
                 if (now >= nextSampleAt) {
                     nextSampleAt = now + mode.intervalMillis
-                    val location = currentPlayerLocation(this, lowPower = mode == LiveReportMode.HOST_ONLY,
-                        maxAgeMillis = if (mode == LiveReportMode.PUBLIC) 4_000L else 12_000L)
-                    if (location == null) LocationReports.issue(this, session, LocationIssue.WAITING_FIX)
-                    else if (!LocationReports.isStopped(this, session, LIVE_REPORTING) && livePolicy(session)?.mode == mode) {
-                        api.mutate(session, LOCATION_ROUTE, location.sample(mode.wireValue), UUID.randomUUID().toString())
-                        LocationReports.success(this, session, mode.wireValue, location)
-                    }
+                    reportLivePosition(policy, mode)
                 }
                 val wakeAt = minOf(nextSampleAt, policy.refreshAt)
                 withTimeoutOrNull((wakeAt - SystemClock.elapsedRealtime()).coerceAtLeast(100L)) {
@@ -265,6 +263,33 @@ class LocationSharingService : Service() {
                 LocationReports.issue(this, session, LocationIssue.NETWORK)
                 delay(6_000L)
             }
+        }
+    }
+
+    private suspend fun reportLivePosition(policy: LiveTrackingPolicy, mode: LiveReportMode) = coroutineScope {
+        val session = policy.session
+        val public = mode == LiveReportMode.PUBLIC
+        val sample = launch(start = CoroutineStart.LAZY) {
+            val location = currentPlayerLocation(this@LocationSharingService, lowPower = !public,
+                maxAgeMillis = if (public) 4_000L else 12_000L)
+            if (location == null) {
+                LocationReports.issue(this@LocationSharingService, session, LocationIssue.WAITING_FIX)
+                return@launch
+            }
+            val latest = livePolicy(session)
+            if (LocationReports.isStopped(this@LocationSharingService, session, LIVE_REPORTING) || latest?.mode != mode ||
+                (public && latest.windowId != policy.windowId)) return@launch
+            api.mutate(session, LOCATION_ROUTE, location.sample(mode.wireValue), UUID.randomUUID().toString())
+            LocationReports.success(this@LocationSharingService, session, mode.wireValue, location)
+        }
+        val stopWatcher = if (public) launch(start = CoroutineStart.UNDISPATCHED) {
+            LocationReports.state.first { it.playerId == session.playerId && it.windowExitPending(policy.windowId) }
+            sample.cancel()
+        } else null
+        try {
+            sample.join()
+        } finally {
+            stopWatcher?.cancel()
         }
     }
 
@@ -330,7 +355,7 @@ class LocationSharingService : Service() {
             val sharing = room.locationSharing
             val transition = listOfNotNull(sharing.startsAt, sharing.endsAt).filter { it.isAfter(room.serverNow) }.minOrNull()
             val refreshIn = transition?.let { Duration.between(room.serverNow, it).toMillis().coerceIn(0L, 30_000L) } ?: 30_000L
-            liveTracking.value = LiveTrackingPolicy(session, room.liveReportMode(), room.revision, room.serverNow,
+            liveTracking.value = LiveTrackingPolicy(session, room.liveReportMode(), room.liveWindowId, room.revision, room.serverNow,
                 SystemClock.elapsedRealtime() + refreshIn)
         }
 

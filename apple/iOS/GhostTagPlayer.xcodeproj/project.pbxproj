@@ -165,11 +165,11 @@
             buildSettings = {
                 ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
                 CODE_SIGN_STYLE = Automatic;
-                CURRENT_PROJECT_VERSION = 6;
+                CURRENT_PROJECT_VERSION = 9;
                 ENABLE_PREVIEWS = YES;
                 GENERATE_INFOPLIST_FILE = YES;
                 INFOPLIST_FILE = Info.plist;
-                MARKETING_VERSION = 0.2.4;
+                MARKETING_VERSION = 0.2.7;
                 PRODUCT_BUNDLE_IDENTIFIER = com.zephyracle.ghosttag.player;
                 PRODUCT_NAME = "$(TARGET_NAME)";
                 SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
@@ -183,10 +183,10 @@
             buildSettings = {
                 ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
                 CODE_SIGN_STYLE = Automatic;
-                CURRENT_PROJECT_VERSION = 6;
+                CURRENT_PROJECT_VERSION = 9;
                 GENERATE_INFOPLIST_FILE = YES;
                 INFOPLIST_FILE = Info.plist;
-                MARKETING_VERSION = 0.2.4;
+                MARKETING_VERSION = 0.2.7;
                 PRODUCT_BUNDLE_IDENTIFIER = com.zephyracle.ghosttag.player;
                 PRODUCT_NAME = "$(TARGET_NAME)";
                 SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";

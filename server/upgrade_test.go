@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/base64"
+	"fmt"
 	"image"
 	"image/jpeg"
 	"io"
@@ -47,7 +48,21 @@ func TestUpgradeRoomWorkflow(t *testing.T) {
 	action("/v2/reviews", participant.Token, reviewEdit{ID: draft.ID, Kind: "task", Action: "submit"}, 200)
 	action("/v2/reviews", participant.Token, reviewEdit{ID: draft.ID, Kind: "task", Action: "draft"}, 200)
 	action("/v2/reviews", participant.Token, reviewEdit{ID: draft.ID, Kind: "task", Action: "submit"}, 200)
-	action("/v2/reviews/"+draft.ID+"/decision", testGM, reviewInput{Decision: "approve"}, 200)
+	decision := "/v2/reviews/" + draft.ID + "/decision"
+	action(decision, testGM, reviewInput{Decision: "approve"}, 409)
+	revised := state(testGM).Reviews[0]
+	stale := revised.Revision
+	answer = "更新后的文字凭证"
+	action("/v2/reviews", participant.Token, reviewEdit{ID: draft.ID, Kind: "task", Action: "submit", Answer: &answer}, 200)
+	action(decision, testGM, reviewInput{Decision: "approve", ExpectedRevision: &stale}, 409)
+	if state(testGM).Scores.Human != 0 {
+		t.Fatal("stale review changed score")
+	}
+	revised = state(testGM).Reviews[0]
+	if revised.Answer != answer || revised.Revision <= stale {
+		t.Fatal("review content or revision did not advance")
+	}
+	action(decision, testGM, reviewInput{Decision: "approve", ExpectedRevision: &revised.Revision}, 200)
 	if state(testGM).Scores.Human != 8 {
 		t.Fatal("missing team score")
 	}
@@ -85,7 +100,19 @@ func TestUpgradeRoomWorkflow(t *testing.T) {
 	action("/v2/reviews", hunter.Token, reviewEdit{ID: report.ID, Kind: "capture", Action: "submit"}, 200)
 	f.expect("GET", code+"/v2/reviews/"+report.ID+"/photo", participant.Token, nil, "", 404)
 	f.expect("GET", code+"/v2/reviews/"+report.ID+"/photo", testGM, nil, "", 200)
-	action("/v2/reviews/"+report.ID+"/decision", testGM, reviewInput{Decision: "confirm"}, 200)
+	photoURL := code + "/v2/reviews/" + report.ID + "/photo"
+	f.expect("GET", photoURL+"?revision=0", testGM, nil, "", 409)
+	f.expect("GET", photoURL+"?revision=0", participant.Token, nil, "", 404)
+	for _, review := range state(testGM).Reviews {
+		if review.ID == report.ID {
+			report = review
+		}
+	}
+	if report.Revision == 0 {
+		t.Fatal("submitted capture has no revision")
+	}
+	f.expect("GET", fmt.Sprintf("%s?revision=%d", photoURL, report.Revision), testGM, nil, "", 200)
+	action("/v2/reviews/"+report.ID+"/decision", testGM, reviewInput{Decision: "confirm", ExpectedRevision: &report.Revision}, 200)
 	s = state(hunter.Token)
 	if s.Result == nil || s.Result.Winner != ghost {
 		t.Fatal("missing capture finish")

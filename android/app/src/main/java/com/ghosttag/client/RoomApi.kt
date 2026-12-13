@@ -48,12 +48,17 @@ internal data class Player(val id: String, val nickname: String, val role: Role,
 internal data class GameTask(
     val id: String, val title: String, val category: String, val prompt: String, val points: Int,
     val published: Boolean, val claimed: Boolean, val tags: List<String>, val endsAt: Instant?,
-    val rewardCardId: String?, val eligible: Boolean, val expired: Boolean
+    val rewardCardId: String?, val eligible: Boolean, val expired: Boolean,
+    val estimatedMinutes: Int? = null, val hintAvailable: Boolean = false, val hint: String? = null
 )
 internal data class Notice(val id: String, val message: String, val createdAt: Instant?, val attachments: List<Attachment>, val packetClaimed: Boolean)
 internal data class Attachment(val kind: String, val id: String?, val name: String?, val latitude: Double?, val longitude: Double?,
     val points: Int, val cardId: String?, val size: Long)
-internal data class MarketCard(val id: String, val title: String, val description: String, val price: Int, val status: String)
+internal data class MarketCard(
+    val id: String, val title: String, val description: String, val price: Int, val status: String, val effect: String? = null
+) {
+    val isTaskHint: Boolean get() = effect == "taskHint"
+}
 internal data class Review(val id: String, val kind: String, val status: String, val title: String, val note: String?, val taskId: String?,
     val targetId: String?, val cardId: String?, val answer: String?, val hasPhoto: Boolean, val delta: Int)
 internal data class Todo(val id: String, val kind: String, val title: String, val detail: String, val targetId: String?, val priority: Int)
@@ -74,7 +79,8 @@ internal data class LocationSharing(
     val publicActive: Boolean,
     val liveTracking: Boolean,
     val startsAt: Instant?,
-    val endsAt: Instant?
+    val endsAt: Instant?,
+    val sharingDisabled: Boolean = false
 )
 internal data class Submission(val id: String, val taskId: String, val playerId: String, val status: String, val answer: String?, val hasPhoto: Boolean, val note: String?)
 internal data class Capture(val id: String, val ghostId: String, val targetId: String, val status: String, val note: String?)
@@ -110,7 +116,9 @@ internal data class Room(
     val liveAutoConsent: Boolean,
     val liveLocationJoined: Boolean,
     val penaltyLocationConsent: Boolean,
-    val liveLocationEligible: Boolean
+    val liveLocationEligible: Boolean,
+    val readyPlayerIds: Set<String>? = null,
+    val liveWindowId: String? = null
 )
 
 internal class ApiError(val status: Int, val code: String, message: String) : IOException(message)
@@ -273,6 +281,8 @@ internal class RoomApi {
 
 private fun JSONObject.toRoom(): Room {
     val scores = getJSONObject("scores")
+    val sharing = optJSONObject("locationSharing")
+    val sharingDisabled = sharing?.optBoolean("sharingDisabled") == true
     return Room(
         code = getString("code"),
         name = getString("name"),
@@ -290,7 +300,9 @@ private fun JSONObject.toRoom(): Room {
             GameTask(it.getString("id"), it.getString("title"), it.optString("category"), it.getString("prompt"),
                 it.getInt("points"), it.optBoolean("published"), it.optBoolean("claimed"),
                 it.optJSONArray("tags").strings(), it.instant("endsAt"), it.nullableString("rewardCardId"),
-                it.optBoolean("eligible", true), it.optBoolean("expired"))
+                it.optBoolean("eligible", true), it.optBoolean("expired"),
+                it.optInt("estimatedMinutes").takeIf { minutes -> minutes > 0 }, it.optBoolean("hintAvailable"),
+                it.nullableString("hint"))
         },
         notices = optJSONArray("announcements").objects {
             Notice(it.getString("id"), it.getString("message"), it.instant("createdAt"),
@@ -311,7 +323,8 @@ private fun JSONObject.toRoom(): Room {
             GameResult(it.getString("reason"), it.getString("winner"), it.nullableString("captureId"))
         },
         cards = optJSONArray("cards").objects {
-            MarketCard(it.getString("id"), it.getString("title"), it.optString("description"), it.optInt("price"), it.optString("status"))
+            MarketCard(it.getString("id"), it.getString("title"), it.optString("description"), it.optInt("price"),
+                it.optString("status"), it.nullableString("effect"))
         },
         inventory = optJSONArray("inventory").objects { it.getString("cardId") to it.getInt("quantity") }.toMap(),
         reviews = optJSONArray("reviews").objects {
@@ -323,7 +336,7 @@ private fun JSONObject.toRoom(): Room {
             Todo(it.getString("id"), it.getString("kind"), it.getString("title"), it.getString("detail"),
                 it.nullableString("targetId"), it.getInt("priority"))
         },
-        positions = optJSONArray("positions").objects {
+        positions = if (sharingDisabled) emptyList() else optJSONArray("positions").objects {
             Position(it.getString("playerId"), it.getString("nickname"), it.getDouble("latitude"),
                 it.getDouble("longitude"), it.getDouble("accuracy"), it.instant("updatedAt"))
         },
@@ -331,7 +344,7 @@ private fun JSONObject.toRoom(): Room {
             ZonePenalty(it.getString("id"), it.getString("taskId"), it.getString("status"), it.instant("endsAt"),
                 it.getDouble("latitude"), it.getDouble("longitude"), it.getInt("radiusMeters"))
         },
-        locationSharing = optJSONObject("locationSharing").let {
+        locationSharing = sharing.let {
             LocationSharing(
                 enabled = it?.optBoolean("enabled") ?: false,
                 intervalMinutes = it?.optInt("intervalMinutes", 1)?.coerceIn(1, 60) ?: 1,
@@ -339,7 +352,8 @@ private fun JSONObject.toRoom(): Room {
                 publicActive = it?.optBoolean("publicActive") ?: false,
                 liveTracking = it?.optBoolean("liveTracking") ?: false,
                 startsAt = it?.instant("startsAt"),
-                endsAt = it?.instant("endsAt")
+                endsAt = it?.instant("endsAt"),
+                sharingDisabled = sharingDisabled
             )
         },
         locationConsent = optBoolean("locationConsent"),
@@ -347,7 +361,9 @@ private fun JSONObject.toRoom(): Room {
         liveAutoConsent = optBoolean("liveAutoConsent"),
         liveLocationJoined = optBoolean("liveLocationJoined"),
         penaltyLocationConsent = optBoolean("penaltyLocationConsent"),
-        liveLocationEligible = optBoolean("liveLocationEligible", true)
+        liveLocationEligible = optBoolean("liveLocationEligible", true),
+        readyPlayerIds = optJSONArray("readyPlayerIds")?.strings()?.toSet(),
+        liveWindowId = nullableString("liveWindowId")
     )
 }
 

@@ -10,6 +10,7 @@ import (
 )
 
 type locationSettings struct {
+	SharingDisabled *bool      `json:"sharingDisabled,omitempty"`
 	Enabled         bool       `json:"enabled"`
 	IntervalMinutes int        `json:"intervalMinutes"`
 	PublicationMode string     `json:"publicationMode,omitempty"`
@@ -22,8 +23,9 @@ type locationSettings struct {
 }
 
 type locationConsent struct {
-	Enabled bool   `json:"enabled"`
-	Scope   string `json:"scope,omitempty"`
+	WindowID string `json:"windowId,omitempty"`
+	Enabled  bool   `json:"enabled"`
+	Scope    string `json:"scope,omitempty"`
 }
 
 type position struct {
@@ -162,6 +164,10 @@ func (g *room) nextDeadline() *time.Time {
 			date = candidate
 		}
 	}
+	for _, pos := range g.Positions {
+		expires := g.positionExpiry(pos)
+		choose(&expires)
+	}
 	if configurable(g) {
 		if s := g.LocationSharing; (g.Status == active || g.Status == paused) &&
 			s.Enabled && s.PublicationMode == "automatic" && s.StartsAt != nil {
@@ -198,9 +204,27 @@ func (g *room) cancelTaskPenalty(playerID, taskID string) {
 	}
 }
 
+func (s locationSettings) disabled() bool {
+	return s.SharingDisabled != nil && *s.SharingDisabled
+}
+
+func (g *room) windowID() string {
+	if g.LiveWindowSince == nil {
+		return ""
+	}
+	return g.LiveWindowSince.UTC().Format(time.RFC3339Nano)
+}
+
 func setLocationSharing(_ *http.Request, _ pgx.Tx, g *room, _ player, now time.Time, in locationSettings) error {
 	if !configurable(g) {
 		return wrongPhase()
+	}
+	// Old GM clients cannot silently turn a closed room's location service back on.
+	if in.SharingDisabled == nil {
+		in.SharingDisabled = g.LocationSharing.SharingDisabled
+	}
+	if in.disabled() && in.Enabled {
+		return invalid("请先在新版主持台开启房间位置回传。")
 	}
 	if in.IntervalMinutes < 1 || in.IntervalMinutes > 60 {
 		return invalid("共享间隔需为 1 至 60 分钟。")
@@ -247,12 +271,22 @@ func setLocationSharing(_ *http.Request, _ pgx.Tx, g *room, _ player, now time.T
 		}
 	}
 	in.AllPlayers = false
+	if in.disabled() {
+		in.StartsAt, in.EndsAt = nil, nil
+		in.PublicationMode = "manual"
+		g.LiveAutoConsent = nil
+		g.LiveParticipation = nil
+		g.Positions = nil
+	}
 	previousIDs := g.LocationSharing.ParticipantIDs
 	g.LocationSharing = in
 	for _, p := range g.Players {
 		wasEligible := previousIDs == nil || slices.Contains(*previousIDs, p.ID)
 		if wasEligible != g.liveEligible(p.ID) {
-			delete(g.LiveParticipation, p.ID)
+			// A player who skipped this window stays opted out across list edits.
+			if g.LiveParticipation[p.ID] {
+				delete(g.LiveParticipation, p.ID)
+			}
 			if g.Positions[p.ID].Mode == "live" {
 				delete(g.Positions, p.ID)
 			}
@@ -275,6 +309,9 @@ func setLocationSharing(_ *http.Request, _ pgx.Tx, g *room, _ player, now time.T
 func setLocationConsent(_ *http.Request, _ pgx.Tx, g *room, viewer player, now time.Time, in locationConsent) error {
 	if !configurable(g) {
 		return wrongPhase()
+	}
+	if g.LocationSharing.disabled() && in.Enabled && in.Scope != "penalty" {
+		return failure(409, "location_disabled", "主持人已关闭本局位置共享。")
 	}
 	switch in.Scope {
 	case "liveAuto", "liveJoin", "liveStop":
@@ -414,6 +451,9 @@ func savePosition(_ *http.Request, _ pgx.Tx, g *room, viewer player, now time.Ti
 	if g.Status != active && g.Status != paused {
 		return wrongPhase()
 	}
+	if in.Mode != "penalty" && g.LocationSharing.disabled() {
+		return failure(409, "location_disabled", "主持人已关闭本局位置共享。")
+	}
 	if in.Latitude == nil || in.Longitude == nil || in.Accuracy == nil || !validCoordinate(*in.Latitude, *in.Longitude) || *in.Accuracy < 0 || *in.Accuracy > 5000 {
 		return invalid("定位坐标或精度有误。")
 	}
@@ -550,7 +590,7 @@ func (g *room) applyZoneEffect(p zonePenalty) {
 
 func (g *room) liveWindowOpen(now time.Time) bool {
 	s := g.LocationSharing
-	if !s.Enabled || (g.Status != active && g.Status != paused) {
+	if s.disabled() || !s.Enabled || (g.Status != active && g.Status != paused) {
 		return false
 	}
 	switch s.PublicationMode {
@@ -580,6 +620,11 @@ func (g *room) advanceLiveWindow(now time.Time) bool {
 	}
 	g.LiveWindowSince = nil
 	g.LiveParticipation = nil
+	for id, p := range g.Positions {
+		if p.Mode == "live" {
+			delete(g.Positions, id)
+		}
+	}
 	return true
 }
 
@@ -620,7 +665,16 @@ func (g *room) setLiveConsent(viewer player, now time.Time, in locationConsent) 
 			return nil
 		}
 	case "liveJoin":
+		if in.WindowID != "" && in.WindowID != g.windowID() {
+			if !in.Enabled {
+				return nil
+			}
+			return failure(409, "window_changed", "这次共享已结束，请刷新后重新选择。")
+		}
 		if !g.liveWindowOpen(now) {
+			if !in.Enabled {
+				return nil
+			}
 			return wrongPhase()
 		}
 		if in.Enabled && !g.liveEligible(id) {
@@ -646,9 +700,46 @@ func (g *room) setLiveConsent(viewer player, now time.Time, in locationConsent) 
 	return nil
 }
 
+func (g *room) clearLocationData() {
+	g.Positions = nil
+	g.ZoneSamples = nil
+	g.LocationConsent = nil
+	g.PublicLocationConsent = nil
+	g.LiveAutoConsent = nil
+	g.LiveParticipation = nil
+	g.LiveWindowSince = nil
+	g.PenaltyLocationConsent = nil
+}
+
+func (g *room) positionExpiry(pos position) time.Time {
+	if pos.Mode == "live" {
+		return pos.UpdatedAt.Add(20 * time.Second)
+	}
+	if pos.Mode == "background" {
+		return pos.UpdatedAt.Add(90 * time.Second)
+	}
+	return pos.UpdatedAt.Add(time.Duration(max(1, g.LocationSharing.IntervalMinutes)+2) * time.Minute)
+}
+
+func (g *room) purgeExpiredPositions(now time.Time) bool {
+	changed := false
+	for id, pos := range g.Positions {
+		if !now.Before(g.positionExpiry(pos)) {
+			delete(g.Positions, id)
+			changed = true
+		}
+	}
+	return changed
+}
+
 func (g *room) populateLocation(state *snapshot, viewer player, now time.Time) {
 	state.LocationSharing = g.LocationSharing
+	disabled := g.LocationSharing.disabled()
+	state.LocationSharing.SharingDisabled = &disabled
 	state.LocationSharing.LiveTracking = true
+	if g.liveWindowOpen(now) {
+		state.LiveWindowID = g.windowID()
+	}
 	state.LocationSharing.PublicActive = g.liveWindowOpen(now)
 	if viewer.Role != gm {
 		state.LocationSharing.ParticipantIDs = nil
@@ -666,26 +757,22 @@ func (g *room) populateLocation(state *snapshot, viewer player, now time.Time) {
 	state.PublicLocationConsent = g.PublicLocationConsent[viewer.ID]
 	state.PenaltyLocationConsent = g.PenaltyLocationConsent[viewer.ID]
 	for _, pos := range g.Positions {
+		if disabled || !now.Before(g.positionExpiry(pos)) {
+			continue
+		}
 		member := g.findPlayer(pos.PlayerID)
 		if pos.Mode == "live" || pos.Mode == "background" {
-			maxAge := 90 * time.Second
-			if pos.Mode == "live" && state.LocationSharing.PublicActive && g.liveJoined(pos.PlayerID, now) {
-				maxAge = 20 * time.Second
-			}
-			if now.Sub(pos.UpdatedAt) > maxAge {
-				continue
-			}
 			public := pos.Mode == "live" && viewer.Active && g.liveJoined(pos.PlayerID, now) &&
 				g.LiveWindowSince != nil && !pos.UpdatedAt.Before(*g.LiveWindowSince)
+			if pos.Mode == "live" && !public {
+				continue
+			}
 			if viewer.Role == gm || viewer.ID == pos.PlayerID || public {
 				state.Positions = append(state.Positions, pos)
 			}
 			continue
 		}
 		if g.LocationSharing.Enabled {
-			if now.Sub(pos.UpdatedAt) > time.Duration(state.LocationSharing.IntervalMinutes+2)*time.Minute {
-				continue
-			}
 			legacyAudience := g.LocationSharing.PublicationMode == "" && (pos.PlayerID == gm ||
 				(member != nil && member.Active && member.Role != unassigned && member.Role == viewer.Role))
 			publicAudience := g.LocationSharing.ParticipantIDs == nil && viewer.Active && state.LocationSharing.PublicActive &&

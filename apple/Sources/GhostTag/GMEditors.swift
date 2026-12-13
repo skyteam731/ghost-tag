@@ -66,6 +66,8 @@ struct GMTaskEditor: View {
     @State private var prompt = ""
     @State private var category = "自定义"
     @State private var tags = ""
+    @State private var estimatedMinutes = 0
+    @State private var hint = ""
     @State private var points = 10
     @State private var rewardCard = ""
     @State private var deadline = Deadline.none
@@ -91,6 +93,8 @@ struct GMTaskEditor: View {
         _prompt = State(initialValue: task.prompt)
         _category = State(initialValue: task.category)
         _tags = State(initialValue: (task.tags ?? []).joined(separator: "，"))
+        _estimatedMinutes = State(initialValue: task.estimatedMinutes ?? 0)
+        _hint = State(initialValue: task.hint ?? "")
         _points = State(initialValue: task.points)
         _rewardCard = State(initialValue: task.rewardCardId ?? "")
         _published = State(initialValue: task.published && !copying)
@@ -126,6 +130,17 @@ struct GMTaskEditor: View {
                 Text("任务说明").font(.subheadline.weight(.medium))
                 TextField("任务说明", text: $prompt, axis: .vertical)
                     .lineLimit(3...7).textFieldStyle(.roundedBorder)
+                integerField("预计耗时（分钟）", value: $estimatedMinutes)
+                Text((0...180).contains(estimatedMinutes) ? "填 0 可省略预计耗时。" : "请输入 0 至 180 分钟。")
+                    .font(.callout).foregroundStyle(.secondary)
+            }
+            Panel {
+                SectionTitle("任务提示")
+                TextField("填写提示（可选）", text: $hint, axis: .vertical)
+                    .lineLimit(2...5).textFieldStyle(.roundedBorder)
+                    .accessibilityLabel("任务提示")
+                Text(hint.trimmed.unicodeScalars.count > 400 ? "提示最多 400 字。" : "玩家使用提示券后可查看。留空表示此任务没有提示。")
+                    .font(.callout).foregroundStyle(.secondary)
             }
             Panel {
                 SectionTitle("任务奖励")
@@ -173,6 +188,7 @@ struct GMTaskEditor: View {
         guard (1...80).contains(title.trimmed.unicodeScalars.count),
               (1...1200).contains(prompt.trimmed.unicodeScalars.count),
               (1...24).contains(category.trimmed.unicodeScalars.count),
+              (0...180).contains(estimatedMinutes), hint.trimmed.unicodeScalars.count <= 400,
               tagList.count <= 8, tagList.allSatisfy({ $0.unicodeScalars.count <= 20 }),
               !rewardCard.isEmpty || (0...10000).contains(points) else { return false }
         if deadline == .absolute, !(Date.now...Date.now.addingTimeInterval(604800)).contains(date) { return false }
@@ -196,6 +212,11 @@ struct GMTaskEditor: View {
             "points": rewardCard.isEmpty ? points : 0, "rewardCardId": rewardCard, "published": published
         ]
         if let task, !copying { body["id"] = task.id }
+        if estimatedMinutes > 0 || (!copying && task?.estimatedMinutes != nil) {
+            body["estimatedMinutes"] = estimatedMinutes
+        }
+        let hintText = hint.trimmed
+        if !hintText.isEmpty || (!copying && task?.hint != nil) { body["hint"] = hintText }
         if deadline == .absolute { body["endsAt"] = ISO8601DateFormatter().string(from: date) }
         if deadline == .relative { body["durationMinutes"] = minutes }
         if deadline != .none, hasZone { body["penalty"] = zonePayload }
@@ -211,6 +232,7 @@ struct GMCardEditor: View {
     @State private var description: String
     @State private var price: Int
     @State private var status: CardAvailability
+    @State private var effect: String
 
     init(session: GameSession, card: MarketCard?) {
         self.session = session
@@ -219,6 +241,7 @@ struct GMCardEditor: View {
         _description = State(initialValue: card?.description ?? "")
         _price = State(initialValue: card?.price ?? 0)
         _status = State(initialValue: card?.status ?? .blocked)
+        _effect = State(initialValue: card?.effect ?? "")
     }
 
     var body: some View {
@@ -227,13 +250,17 @@ struct GMCardEditor: View {
                 if card == nil {
                     Menu("从预设填写", systemImage: "text.badge.plus") {
                         Button("补给券") { preset("补给券", "向主持人出示，领取本局约定的补给。", price: 10) }
-                        Button("提示券") { preset("提示券", "向主持人出示，询问本局约定的提示。", price: 15) }
+                        Button("提示券") { preset("提示券", "使用一张，解锁一项已领取任务的提示。", price: 15, effect: "taskHint") }
                         Button("活动资格") { preset("活动资格", "向主持人出示，登记参加本局约定的附加活动。", price: 0) }
                     }
                 }
                 editorText("卡片名称", text: $title)
                 TextField("卡片说明", text: $description, axis: .vertical).lineLimit(2...6).textFieldStyle(.roundedBorder)
                 integerField("价格（积分）", value: $price)
+                Picker("卡片效果", selection: $effect) {
+                    Text("无自动效果").tag("")
+                    Text("解锁任务提示").tag("taskHint")
+                }
                 Picker("状态", selection: $status) {
                     ForEach(CardAvailability.allCases) { option in Text(option.label).tag(option) }
                 }.pickerStyle(.segmented)
@@ -246,16 +273,18 @@ struct GMCardEditor: View {
         }
     }
 
-    private func preset(_ title: String, _ description: String, price: Int) {
+    private func preset(_ title: String, _ description: String, price: Int, effect: String = "") {
         self.title = title
         self.description = description
         self.price = price
+        self.effect = effect
         status = .blocked
     }
 
     private func save() async {
         var body: [String: Any] = ["title": title.trimmed, "description": description.trimmed, "price": price, "status": status.rawValue]
         if let card { body["id"] = card.id }
+        if !effect.isEmpty || card?.effect != nil { body["effect"] = effect }
         if await session.action("/v2/cards", body, success: "卡片已保存。") { dismiss() }
     }
 }

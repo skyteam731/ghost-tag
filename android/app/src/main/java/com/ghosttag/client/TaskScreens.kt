@@ -62,7 +62,8 @@ internal fun TasksTab(modifier: Modifier, room: Room, state: PlayerState, model:
         val relevant = when (filter) {
             TaskFilter.ACTIVE -> task.eligible && !task.expired
             TaskFilter.MINE -> task.claimed || task.id in recent || reviews.containsKey(task.id)
-            TaskFilter.DUE -> task.eligible && !task.expired && task.endsAt?.let { it <= cutoff } == true &&
+            TaskFilter.DUE -> task.eligible && !task.expired &&
+                task.endsAt?.let { it > room.serverNow && it <= cutoff } == true &&
                 reviews[task.id].orEmpty().none { it.status in setOf("approved", "pending") }
             TaskFilter.ALL -> true
         }
@@ -71,6 +72,7 @@ internal fun TasksTab(modifier: Modifier, room: Room, state: PlayerState, model:
             .any { it.contains(query, ignoreCase = true) })
     }.sortedWith(compareBy<GameTask>({ it.expired }, { !it.eligible }, { it.endsAt ?: Instant.MAX }))
     val canPlay = room.viewerCanPlay() && state.syncProblem == null
+    val hintCard = room.taskHintCards().firstOrNull()
     val listState = rememberLazyListState()
     LaunchedEffect(targetId) {
         if (targetId != null) {
@@ -120,24 +122,58 @@ internal fun TasksTab(modifier: Modifier, room: Room, state: PlayerState, model:
                     Tag("${task.points} 分")
                 }
                 Text(task.prompt, style = MaterialTheme.typography.bodyLarge)
+                task.estimatedMinutes?.let { Text("预计 $it 分钟", color = QuietInk, style = MaterialTheme.typography.bodyMedium) }
                 if (due != null) Text(if (task.expired) "已于 $due 结束" else "$due 截止",
                     color = if (task.expired) QuietInk else Ink, style = MaterialTheme.typography.bodyMedium)
                 if (reward != null) Text("卡片奖励 · $reward", color = QuietInk, style = MaterialTheme.typography.bodyMedium)
+                if (task.hint != null) {
+                    TaskHint(task.hint)
+                } else if (room.canUnlockTaskHint(task)) {
+                    if (hintCard == null) {
+                        Text("可用提示卡解锁提示。请在「卡片」查看提示卡。", color = QuietInk, style = MaterialTheme.typography.bodyMedium)
+                    } else {
+                        UnlockTaskHint(task, hintCard, canPlay && state.busy == null, model::unlockTaskHint)
+                    }
+                }
                 review?.let { ReviewStatus(it.status) }
                 if (task.id in recent) Tag("有本机草稿")
                 when {
+                    !task.claimed && task.eligible && !task.expired && canPlay ->
+                        SecondaryAction("领取任务", { model.claim(task) }, Modifier.fillMaxWidth(), enabled = state.busy == null)
                     task.id in recent -> PrimaryAction("继续草稿", { model.editTask(task.id) },
                         Modifier.fillMaxWidth(), enabled = state.busy == null)
                     task.expired && due == null -> Tag("已截止", CanvasWhite, QuietInk)
                     task.expired && review == null -> Unit
                     !task.eligible -> Tag("未分配给你", CanvasWhite, QuietInk)
-                    !task.claimed && canPlay -> SecondaryAction("领取任务", { model.claim(task) }, Modifier.fillMaxWidth(), enabled = state.busy == null)
                     review != null -> SecondaryAction("查看审核", { model.openReview(review) }, Modifier.fillMaxWidth(), enabled = state.busy == null)
                     task.claimed && room.phase in setOf(Phase.ACTIVE, Phase.PAUSED) ->
                         PrimaryAction("填写凭证", { model.editTask(task.id) }, Modifier.fillMaxWidth(), enabled = state.busy == null)
                     task.claimed -> Tag("已领取")
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun TaskHint(hint: String) {
+    Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+        Text("任务提示", style = MaterialTheme.typography.labelLarge)
+        Text(hint, style = MaterialTheme.typography.bodyLarge)
+    }
+}
+
+@Composable
+private fun UnlockTaskHint(task: GameTask, card: MarketCard, enabled: Boolean, unlock: (String, String) -> Unit) {
+    var confirm by rememberSaveable(task.id, card.id) { mutableStateOf(false) }
+    LaunchedEffect(enabled) {
+        if (!enabled) confirm = false
+    }
+    SecondaryAction("使用提示卡", { confirm = true }, Modifier.fillMaxWidth(), enabled = enabled)
+    if (confirm && enabled) {
+        ConfirmDialog("解锁任务提示？", "消耗 1 张「${card.title}」，解锁「${task.title}」的提示。", "确认使用", { confirm = false }) {
+            confirm = false
+            unlock(task.id, card.id)
         }
     }
 }
@@ -257,7 +293,10 @@ internal fun ReviewEditor(room: Room?, state: PlayerState, editor: ReviewEditorS
             GameCard {
                 Text(editor.title, style = MaterialTheme.typography.headlineMedium)
                 editor.status?.let { ReviewStatus(it) }
-                editor.taskId?.let { id -> room?.tasks?.firstOrNull { it.id == id }?.let { Text(it.prompt) } }
+                room?.tasks?.firstOrNull { it.id == editor.taskId }?.let { task ->
+                    Text(task.prompt)
+                    task.hint?.let { TaskHint(it) }
+                }
                 editor.note?.let { Feedback("审核意见 · $it", error = editor.status == "rejected") }
                 if (editor.kind == "score") {
                     room?.reviews?.firstOrNull { it.id == editor.id && it.delta != 0 }?.let { score ->

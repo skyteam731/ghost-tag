@@ -10,6 +10,7 @@ import androidx.core.content.FileProvider
 import java.io.IOException
 import java.time.Duration
 import java.util.Locale
+import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -17,7 +18,9 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.withLock
@@ -78,12 +81,21 @@ internal class PlayerModel(application: Application) : AndroidViewModel(applicat
     private var feed: Job? = null
     private var changes: Channel<Unit>? = null
     private var photoJob: Job? = null
+    private var locationSampleJob: Job? = null
+    private var locationStopJob: Job? = null
+    private var preauthorizedLocation: Session? = null
     private val notifications = MatchNotifications(application)
 
     init {
         restoreSession()
         viewModelScope.launch {
             LocationSharingService.modes.collect { reconcileFeed() }
+        }
+        viewModelScope.launch {
+            LocationReports.state.map { it.retryableStopPending }.distinctUntilChanged().collect { pending ->
+                reconcileFeed()
+                if (pending) refresh()
+            }
         }
     }
 
@@ -107,7 +119,9 @@ internal class PlayerModel(application: Application) : AndroidViewModel(applicat
     }
 
     fun setForeground(value: Boolean) {
+        if (foreground == value) return
         foreground = value
+        if (value && feed?.isActive == true) refresh()
         reconcileFeed()
     }
 
@@ -155,11 +169,36 @@ internal class PlayerModel(application: Application) : AndroidViewModel(applicat
         }
     }
 
+    fun setReady(ready: Boolean) {
+        val current = state.value
+        val session = current.session ?: return
+        val room = current.room ?: return
+        val readyPlayerIds = room.readyPlayerIds ?: return
+        if (current.sessionUnavailable || room.phase != Phase.WAITING || !room.viewer.active || room.viewer.role == Role.GM ||
+            (room.viewer.id in readyPlayerIds) == ready) return
+        action(UPDATING_READY) {
+            mutate(session, listOf("v2", "ready"), JSONObject().put("ready", ready),
+                synchronize = true, operationRevision = room.revision)
+        }
+    }
+
     fun claim(task: GameTask) {
         val session = state.value.session ?: return
         action("正在领取…") {
-            mutate(session, listOf("tasks", task.id, "claim"), JSONObject())
+            mutate(session, listOf("tasks", task.id, "claim"), JSONObject(), synchronize = true)
             mutableState.update { it.copy(success = "已领取任务") }
+        }
+    }
+
+    fun unlockTaskHint(taskId: String, cardId: String) {
+        val current = state.value
+        val session = current.session ?: return
+        val room = current.room ?: return
+        val task = room.tasks.firstOrNull { it.id == taskId } ?: return
+        if (current.syncProblem != null || !room.canUnlockTaskHint(task) ||
+            room.taskHintCards().none { it.id == cardId }) return
+        action("正在解锁提示…") {
+            mutate(session, listOf("v2", "tasks", taskId, "hint"), JSONObject().put("cardId", cardId), synchronize = true)
         }
     }
 
@@ -425,7 +464,7 @@ internal class PlayerModel(application: Application) : AndroidViewModel(applicat
     fun locateOnMapOnly() {
         val current = state.value
         val room = current.room ?: return
-        if (current.mapLocating || current.syncProblem != null || !room.locationSharing.publicActive || !room.viewer.active) return
+        if (current.mapLocating || !room.canUseLocalMap()) return
         mutableState.update { it.copy(mapLocating = true) }
         viewModelScope.launch {
             try {
@@ -434,7 +473,7 @@ internal class PlayerModel(application: Application) : AndroidViewModel(applicat
                     return@launch
                 }
                 mutableState.update {
-                    if (it.room?.viewer?.id != room.viewer.id || !it.room.locationSharing.publicActive) it
+                    if (it.room?.viewer?.id != room.viewer.id || !it.room.canUseLocalMap()) it
                     else it.copy(mapSelf = Position(room.viewer.id, room.viewer.nickname, location.latitude, location.longitude,
                         location.accuracy.toDouble(), java.time.Instant.ofEpochMilli(location.time)))
                 }
@@ -452,18 +491,19 @@ internal class PlayerModel(application: Application) : AndroidViewModel(applicat
         val session = state.value.session ?: return
         val room = state.value.room ?: return
         val app = getApplication<Application>()
-        if (!room.locationSharing.enabled || !room.canSendLocations() ||
-            LocationReports.state.value.pendingStop.isNotEmpty()) {
+        if (!room.canSendMapLocations() || !room.locationSharing.enabled || LocationReports.state.value.sharingStopPending) {
             showError("当前无法上报位置。")
             return
         }
-        action("正在定位…") {
+        val job = action("正在定位…") {
             val location = currentPlayerLocation(app)
             if (location == null) {
                 LocationReports.issue(app, session, LocationIssue.WAITING_FIX)
                 throw IllegalStateException("定位未返回，请检查系统定位后重试。")
             }
-            if (LocationReports.state.value.pendingStop.isNotEmpty()) return@action
+            val latest = state.value
+            if (latest.session != session || latest.room?.canSendMapLocations() != true ||
+                !latest.room.locationSharing.enabled || LocationReports.state.value.sharingStopPending) return@action
             try {
                 mutate(session, listOf("v2", "location"), location.sample("once", includeTimestamp = false))
             } catch (cancel: CancellationException) {
@@ -475,13 +515,18 @@ internal class PlayerModel(application: Application) : AndroidViewModel(applicat
             LocationReports.success(app, session, "once", location)
             mutableState.update { it.copy(success = "已发送当前位置") }
         }
+        if (job != null) locationSampleJob = job
     }
 
     fun setLocationConsent(enabled: Boolean, penalty: Boolean = false) {
         val session = state.value.session ?: return
         val room = state.value.room ?: return
-        if (enabled && !penalty && (!room.locationSharing.enabled || !room.canSendLocations() ||
-            LocationReports.state.value.pendingStop.isNotEmpty())) {
+        if (!enabled && !penalty) {
+            stopLocationSharing()
+            return
+        }
+        if (enabled && !penalty && (!room.locationSharing.enabled || !room.canSendMapLocations() ||
+            LocationReports.state.value.sharingStopPending)) {
             showError("当前无法开启自动上报。")
             return
         }
@@ -490,11 +535,13 @@ internal class PlayerModel(application: Application) : AndroidViewModel(applicat
         action(if (enabled) "正在开启…" else "正在关闭…") {
             val body = JSONObject().put("enabled", enabled)
             if (penalty) body.put("scope", "penalty")
-            LocationReports.consentLock.withLock {
+            val lock = if (penalty) LocationReports.penaltyConsentLock else LocationReports.consentLock
+            lock.withLock {
                 if (enabled && LocationReports.isStopped(application, session,
                         if (penalty) LocationSharingService.PENALTY else LocationSharingService.AUTO)) return@action
                 mutate(session, listOf("v2", "location", "consent"), body, synchronize = true)
-                if (enabled && (penalty || LocationReports.state.value.pendingStop.isEmpty())) {
+                if (enabled && (penalty || (state.value.room?.canSendMapLocations() == true &&
+                        !LocationReports.state.value.sharingStopPending))) {
                     LocationSharingService.allowMode(application, penalty)
                 }
             }
@@ -510,35 +557,50 @@ internal class PlayerModel(application: Application) : AndroidViewModel(applicat
     fun setPublicLocationConsent(enabled: Boolean) {
         val session = state.value.session ?: return
         val room = state.value.room ?: return
-        if (enabled && (!room.locationSharing.enabled || !room.canSendLocations() || room.locationSharing.publicationMode == null ||
-            LocationReports.state.value.pendingStop.isNotEmpty())) {
+        if (enabled && (!room.locationSharing.enabled || !room.canSendMapLocations() || room.locationSharing.publicationMode == null ||
+            LocationReports.state.value.sharingStopPending)) {
             showError("当前无法授权公开位置。")
             return
         }
         action(if (enabled) "正在授权…" else "正在取消公开授权…") {
             val body = JSONObject().put("enabled", enabled).put("scope", "public")
             LocationReports.consentLock.withLock {
-                if (enabled && LocationReports.state.value.pendingStop.isNotEmpty()) return@action
+                if (enabled && LocationReports.state.value.sharingStopPending) return@action
                 mutate(session, listOf("v2", "location", "consent"), body, synchronize = true)
             }
             mutableState.update { it.copy(success = if (enabled) "已允许向本房间玩家公开位置" else "已取消向玩家公开位置") }
         }
     }
 
-    fun setLiveLocationConsent(consent: LiveLocationConsent, enabled: Boolean) {
-        val session = state.value.session ?: return
-        val room = state.value.room ?: return
-        if (consent == LiveLocationConsent.STOP) {
+    fun setLiveLocationConsent(consent: LiveLocationConsent, enabled: Boolean, expectedWindowId: String? = null) {
+        val current = state.value
+        val session = current.session ?: return
+        val room = current.room ?: return
+        if (consent == LiveLocationConsent.STOP ||
+            (consent == LiveLocationConsent.AUTO && !enabled && room.phase == Phase.WAITING)) {
             stopLocationSharing()
             return
         }
-        if (!room.locationSharing.liveTracking || (enabled && !room.canSendLocations()) ||
-            (enabled && LocationReports.state.value.pendingStop.isNotEmpty()) ||
-            (enabled && consent == LiveLocationConsent.JOIN && (!room.locationSharing.publicActive || !room.liveLocationEligible))) {
-            showError("实时共享状态已变化，请刷新后重试。")
+        val windowChoice = consent == LiveLocationConsent.JOIN
+        if (windowChoice && (!room.locationSharing.publicActive || room.liveWindowId != expectedWindowId)) {
+            showError("这次公开共享已结束，请重新选择。")
             return
         }
         val application = getApplication<Application>()
+        if (windowChoice && !enabled) {
+            LocationReports.queueStop(application, session, setOf(windowExitScope(expectedWindowId)))
+            val snapshotFresh = current.syncProblem == null && SystemClock.elapsedRealtime() - current.roomReceivedAt <= 5_000L
+            retryLocationStops(session, tryLegacyExit = expectedWindowId == null && snapshotFresh)
+            return
+        }
+        val allowed = if (consent == LiveLocationConsent.AUTO) room.canAuthorizeLiveAuto() else room.canSendMapLocations()
+        if (!room.locationSharing.liveTracking || (enabled && !allowed) ||
+            (enabled && LocationReports.state.value.sharingStopPending) ||
+            (windowChoice && (!room.liveLocationEligible ||
+                (expectedWindowId != null && LocationReports.state.value.windowExitPending(expectedWindowId))))) {
+            showError("实时共享状态已变化，请刷新后重试。")
+            return
+        }
         val mode = LocationSharingService.LIVE_REPORTING
         action(if (enabled) "正在开启位置上报…" else "正在更新位置授权…") {
             val running = mode in LocationSharingService.modes.value
@@ -547,17 +609,29 @@ internal class PlayerModel(application: Application) : AndroidViewModel(applicat
                 withTimeoutOrNull(1_000L) { LocationSharingService.modes.first { mode !in it } }
             }
             val body = JSONObject().put("enabled", enabled).put("scope", consent.wireValue)
+            if (windowChoice && expectedWindowId != null) body.put("windowId", expectedWindowId)
             LocationReports.consentLock.withLock {
-                if (LocationReports.state.value.pendingStop.isNotEmpty()) return@action
-                mutate(session, listOf("v2", "location", "consent"), body, synchronize = true)
+                if (LocationReports.state.value.sharingStopPending) return@action
+                if (windowChoice && state.value.room?.let {
+                        !it.locationSharing.publicActive || it.liveWindowId != expectedWindowId
+                    } != false) return@action
+                mutate(session, listOf("v2", "location", "consent"), body, synchronize = true,
+                    operationRevision = room.revision)
+                if (windowChoice && expectedWindowId == null) {
+                    LocationReports.discardStops(application, session, setOf(windowExitScope(null)))
+                }
                 if ((enabled || running) && state.value.room?.liveReportMode() != null &&
-                    LocationReports.state.value.pendingStop.isEmpty()) {
+                    !LocationReports.state.value.sharingStopPending) {
                     LocationSharingService.allowMode(application, mode)
                 }
             }
             val message = when (consent) {
-                LiveLocationConsent.AUTO -> if (enabled) "已开启自动定位" else "已关闭自动定位"
-                LiveLocationConsent.JOIN -> if (enabled) "已加入本次实时共享" else "已退出本次实时共享"
+                LiveLocationConsent.AUTO -> when {
+                    !enabled -> "已关闭自动定位"
+                    state.value.room?.phase == Phase.WAITING -> "已授权，开赛后开始上报"
+                    else -> "已开启自动定位"
+                }
+                LiveLocationConsent.JOIN -> "已加入本次实时共享"
                 LiveLocationConsent.STOP -> "已停止位置上报并撤回位置"
             }
             mutableState.update { it.copy(success = message) }
@@ -565,7 +639,9 @@ internal class PlayerModel(application: Application) : AndroidViewModel(applicat
     }
 
     fun resumeLiveLocation() {
-        if (state.value.room?.liveReportMode() == null || LocationReports.state.value.pendingStop.isNotEmpty()) {
+        val room = state.value.room
+        val delivery = LocationReports.state.value
+        if (room == null || room.liveReportMode(delivery.windowExitPending(room.liveWindowId)) == null || delivery.sharingStopPending) {
             showError("实时共享状态已变化，请刷新后重试。")
             return
         }
@@ -578,26 +654,22 @@ internal class PlayerModel(application: Application) : AndroidViewModel(applicat
         val current = state.value
         val session = current.session ?: return
         val app = getApplication<Application>()
-        val status = LocationReports.state.value
-        if (status.stopping) return
-        val pending = status.pendingStop
-        val scopes = pending.ifEmpty {
-            if (current.room?.locationSharing?.liveTracking == true) setOf(LiveLocationConsent.STOP.wireValue)
+        val scopes = if (current.room?.locationSharing?.liveTracking == true) setOf(LiveLocationConsent.STOP.wireValue)
             else setOf("auto")
-        }
         LocationReports.queueStop(app, session, scopes)
+        preauthorizedLocation = null
+        locationSampleJob?.cancel()
         LocationSharingService.stopMode(app, LocationSharingService.LIVE_REPORTING)
         LocationSharingService.stopMode(app, LocationSharingService.AUTO)
-        viewModelScope.launch {
-            try {
-                LocationReports.sendStops(app, session, api)
-                applyRoom(session, api.room(session))
-                mutableState.update { it.copy(success = "已停止位置共享", actionError = null) }
-            } catch (cancel: CancellationException) {
-                throw cancel
-            } catch (_: Exception) {
-                refresh()
-            }
+        retryLocationStops(session)
+    }
+
+    private fun retryLocationStops(session: Session, tryLegacyExit: Boolean = false) {
+        val delivery = LocationReports.state.value
+        if (state.value.session != session || delivery.playerId != session.playerId || delivery.stopping ||
+            (!delivery.retryableStopPending && !tryLegacyExit) || locationStopJob?.isActive == true) return
+        locationStopJob = viewModelScope.launch {
+            if (LocationReports.sendStops(getApplication(), session, api, tryLegacyExit)) refresh()
         }
     }
 
@@ -617,6 +689,9 @@ internal class PlayerModel(application: Application) : AndroidViewModel(applicat
     private suspend fun forgetSession(session: Session?) {
         withContext(Dispatchers.IO) { store.clearSession(session) }
         photoJob?.cancel()
+        locationSampleJob?.cancel()
+        locationStopJob?.cancel()
+        preauthorizedLocation = null
         session?.let(drafts::clear)
         if (session != null) LocationReports.clear(getApplication(), session)
         if (session != null) notifications.clear(session)
@@ -649,10 +724,10 @@ internal class PlayerModel(application: Application) : AndroidViewModel(applicat
         mutableState.update { it.copy(actionError = message, success = null) }
     }
 
-    private fun action(label: String, block: suspend () -> Unit) {
-        if (state.value.busy != null || state.value.restoring) return
+    private fun action(label: String, block: suspend () -> Unit): Job? {
+        if (state.value.busy != null || state.value.restoring) return null
         mutableState.update { it.copy(busy = label, actionError = null, success = null) }
-        viewModelScope.launch {
+        return viewModelScope.launch {
             try {
                 block()
             } catch (cancel: CancellationException) {
@@ -668,10 +743,13 @@ internal class PlayerModel(application: Application) : AndroidViewModel(applicat
 
     private suspend fun mutate(
         session: Session, path: List<String>, body: JSONObject,
-        refreshAfter: Boolean = true, synchronize: Boolean = false
+        refreshAfter: Boolean = true, synchronize: Boolean = false, operationRevision: Long? = null
     ): Room? {
         val fingerprint = path.joinToString("/") + "\n" + body
-        val key = withContext(Dispatchers.IO) { store.operationKey(session.playerId, fingerprint) }
+        val storedKey = withContext(Dispatchers.IO) { store.operationKey(session.playerId, fingerprint) }
+        // Derive a key per revision while keeping one stored key per desired state.
+        val key = if (operationRevision == null) storedKey
+            else UUID.nameUUIDFromBytes("$storedKey:$operationRevision".encodeToByteArray()).toString()
         try {
             api.mutate(session, path, body, key)
         } catch (error: ApiError) {
@@ -692,26 +770,42 @@ internal class PlayerModel(application: Application) : AndroidViewModel(applicat
 
     private fun applyRoom(session: Session, room: Room) {
         val current = state.value
-        if (current.session != session || (current.room?.revision ?: -1) > room.revision) return
+        if (current.session != session || current.room?.let {
+                it.revision > room.revision || (it.revision == room.revision && it.serverNow.isAfter(room.serverNow))
+            } == true) return
+        val app = getApplication<Application>()
+        val sharing = room.locationSharing
         val endedNow = current.room?.phase != Phase.ENDED && room.phase == Phase.ENDED
         if (endedNow) {
             photoJob?.cancel()
             store.clearRoomDrafts(session)
             drafts.clear(session)
-            LocationReports.roomEnded(getApplication(), session)
+            LocationReports.roomEnded(app, session)
+        }
+        LocationReports.reconcileWindowExits(app, session, room)
+        if (sharing.sharingDisabled) {
+            locationSampleJob?.cancel()
+            LocationReports.clearPublicPosition(session)
+            LocationSharingService.stopMode(app, LocationSharingService.LIVE_REPORTING)
+        }
+        if (!room.canAuthorizeLiveAuto() || !room.liveAutoConsent || LocationReports.state.value.sharingStopPending) {
+            preauthorizedLocation = null
+        } else if (room.phase == Phase.WAITING) {
+            preauthorizedLocation = session
         }
         val history = notifications.compare(session, current.room, room)
         LocationSharingService.updateLiveTracking(session, room)
         if (!room.canSendLocations()) {
-            LocationSharingService.stopAll(getApplication())
+            LocationSharingService.stopAll(app)
         } else {
-            if (room.locationSharing.liveTracking || !room.locationSharing.enabled || !room.locationConsent) {
-                LocationSharingService.stopMode(getApplication(), penalty = false)
+            if (sharing.sharingDisabled || sharing.liveTracking || !sharing.enabled || !room.locationConsent) {
+                LocationSharingService.stopMode(app, penalty = false)
             }
             if (room.phase != Phase.ACTIVE || !room.penaltyLocationConsent || room.penalties.none { it.status == "active" }) {
-                LocationSharingService.stopMode(getApplication(), penalty = true)
+                LocationSharingService.stopMode(app, penalty = true)
             }
         }
+        val sharingJustDisabled = sharing.sharingDisabled && current.room?.locationSharing?.sharingDisabled != true
         mutableState.update {
             val editor = it.editor?.let { open ->
                 val review = room.reviews.firstOrNull { entry -> entry.id == open.id }
@@ -722,14 +816,21 @@ internal class PlayerModel(application: Application) : AndroidViewModel(applicat
             it.copy(room = room, roomReceivedAt = SystemClock.elapsedRealtime(),
                 syncProblem = null, sessionUnavailable = false, editor = if (endedNow) null else editor,
                 localDrafts = if (endedNow) emptyList() else it.localDrafts, history = history,
-                mapSelf = it.mapSelf.takeIf { room.locationSharing.publicActive && room.viewer.active })
+                mapSelf = it.mapSelf.takeIf { room.canUseLocalMap() && !sharingJustDisabled })
+        }
+        if (foreground && preauthorizedLocation == session && room.liveReportMode() != null && app.hasLocationPermission()) {
+            if (runCatching { LocationSharingService.allowMode(app, LocationSharingService.LIVE_REPORTING) }.isSuccess) {
+                preauthorizedLocation = null
+            }
         }
     }
 
     private fun reconcileFeed() {
         val session = state.value.session
         val liveReporting = LocationSharingService.LIVE_REPORTING in LocationSharingService.modes.value
-        if ((!foreground && !notifications.enabled() && !liveReporting) || session == null) {
+        val delivery = LocationReports.state.value
+        val pendingStop = session?.playerId == delivery.playerId && delivery.retryableStopPending
+        if ((!foreground && !notifications.enabled() && !liveReporting && !pendingStop) || session == null) {
             feed?.cancel()
             feed = null
             changes = null
@@ -746,6 +847,9 @@ internal class PlayerModel(application: Application) : AndroidViewModel(applicat
                     try {
                         val room = api.room(session)
                         applyRoom(session, room)
+                        if (room.viewer.active && room.phase in setOf(Phase.WAITING, Phase.ACTIVE, Phase.PAUSED)) {
+                            retryLocationStops(session)
+                        }
                     } catch (cancel: CancellationException) {
                         throw cancel
                     } catch (error: Exception) {
@@ -760,7 +864,8 @@ internal class PlayerModel(application: Application) : AndroidViewModel(applicat
                     if (current.socketConnected && current.room?.locationSharing?.let { it.liveTracking && it.publicActive } == true) {
                         delay(500L)
                     }
-                    val delayMillis = if (current.socketConnected && current.syncProblem == null) 25_000L else 5_000L
+                    val delayMillis = if (current.socketConnected && current.syncProblem == null &&
+                        !LocationReports.state.value.retryableStopPending) 25_000L else 5_000L
                     withTimeoutOrNull(delayMillis) { invalidations.receive() }
                 }
             } finally {
@@ -794,7 +899,15 @@ internal class PlayerModel(application: Application) : AndroidViewModel(applicat
 
 }
 
+internal const val UPDATING_READY = "正在更新准备状态…"
+
 internal fun Room.viewerCanPlay(): Boolean = phase == Phase.ACTIVE && viewer.active && viewer.role in setOf(Role.HUMAN, Role.GHOST)
+
+internal fun Room.taskHintCards(): List<MarketCard> = cards.filter { it.isTaskHint && (inventory[it.id] ?: 0) > 0 }
+
+internal fun Room.canUnlockTaskHint(task: GameTask): Boolean = viewerCanPlay() && task.published && task.claimed &&
+    task.eligible && !task.expired && task.hintAvailable && task.hint == null &&
+    reviews.none { it.kind == "task" && it.taskId == task.id && it.status in setOf("pending", "approved") }
 
 internal fun Room.secondsAt(receivedAt: Long, now: Long): Int {
     if (phase == Phase.WAITING) return durationMinutes.coerceAtLeast(0) * 60
@@ -837,6 +950,13 @@ private fun Review.hasSameSubject(kind: String, taskId: String?, targetId: Strin
     }
 
 internal fun Room.canSendLocations() = viewer.active && phase in setOf(Phase.ACTIVE, Phase.PAUSED)
+
+internal fun Room.canSendMapLocations() = canSendLocations() && !locationSharing.sharingDisabled
+
+internal fun Room.canAuthorizeLiveAuto() = locationSharing.liveTracking && !locationSharing.sharingDisabled &&
+    viewer.active && (phase == Phase.WAITING || canSendLocations())
+
+internal fun Room.canUseLocalMap() = viewer.active && (locationSharing.publicActive || locationSharing.sharingDisabled)
 
 internal fun ReviewEditorState.canSubmit(room: Room): Boolean {
     if ((status != null && status != "draft" && status != "rejected") || !room.viewerCanPlay()) return false

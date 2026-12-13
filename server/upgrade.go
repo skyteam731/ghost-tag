@@ -10,11 +10,12 @@ import (
 )
 
 type marketplaceCard struct {
-	ID          string `json:"id"`
-	Title       string `json:"title"`
-	Description string `json:"description"`
-	Price       int    `json:"price"`
-	Status      string `json:"status"`
+	ID          string  `json:"id"`
+	Title       string  `json:"title"`
+	Description string  `json:"description"`
+	Price       int     `json:"price"`
+	Status      string  `json:"status"`
+	Effect      *string `json:"effect,omitempty"`
 }
 
 type reviewRecord struct {
@@ -30,20 +31,23 @@ type reviewRecord struct {
 	Answer   string `json:"answer,omitempty"`
 	HasPhoto bool   `json:"hasPhoto,omitempty"`
 	Delta    int    `json:"delta,omitempty"`
+	Revision int    `json:"revision"`
 }
 
 type taskConfig struct {
-	ID              string     `json:"id,omitempty"`
-	Title           string     `json:"title,omitempty"`
-	Prompt          string     `json:"prompt,omitempty"`
-	Category        string     `json:"category,omitempty"`
-	Tags            []string   `json:"tags,omitempty"`
-	Points          *int       `json:"points,omitempty"`
-	RewardCardID    string     `json:"rewardCardId,omitempty"`
-	EndsAt          *time.Time `json:"endsAt,omitempty"`
-	DurationMinutes int        `json:"durationMinutes,omitempty"`
-	Penalty         *zoneRule  `json:"penalty,omitempty"`
-	Published       *bool      `json:"published,omitempty"`
+	ID               string     `json:"id,omitempty"`
+	Title            string     `json:"title,omitempty"`
+	Prompt           string     `json:"prompt,omitempty"`
+	Category         string     `json:"category,omitempty"`
+	Tags             []string   `json:"tags,omitempty"`
+	Points           *int       `json:"points,omitempty"`
+	RewardCardID     string     `json:"rewardCardId,omitempty"`
+	EndsAt           *time.Time `json:"endsAt,omitempty"`
+	DurationMinutes  int        `json:"durationMinutes,omitempty"`
+	Penalty          *zoneRule  `json:"penalty,omitempty"`
+	Published        *bool      `json:"published,omitempty"`
+	EstimatedMinutes *int       `json:"estimatedMinutes,omitempty"`
+	Hint             *string    `json:"hint,omitempty"`
 }
 
 type playerSettingsView struct {
@@ -70,7 +74,9 @@ type todoItem struct {
 
 func (a *api) upgradeRoutes(m *http.ServeMux) {
 	const v = "/api/v1/rooms/{code}/v2"
+	m.HandleFunc("POST "+v+"/ready", post(a, "player", setReady))
 	m.HandleFunc("POST "+v+"/tasks", post(a, gm, a.configureTask))
+	m.HandleFunc("POST "+v+"/tasks/{id}/hint", post(a, "player", useTaskHint))
 	m.HandleFunc("POST "+v+"/tasks/publish-batch", post(a, gm, a.publishTaskBatch))
 	m.HandleFunc("POST "+v+"/cards", post(a, gm, configureCard))
 	m.HandleFunc("POST "+v+"/cards/{id}/purchase", post(a, "player", buyCard))
@@ -163,6 +169,22 @@ func (a *api) configureTask(_ *http.Request, _ pgx.Tx, g *room, _ player, now ti
 	if input.DurationMinutes < 0 || input.DurationMinutes > 720 || (input.EndsAt != nil && input.DurationMinutes != 0) {
 		return invalid("请选择一种结束方式，时长最多 720 分钟。")
 	}
+	if input.EstimatedMinutes == nil {
+		input.EstimatedMinutes = &base.EstimatedMinutes
+	}
+	if *input.EstimatedMinutes < 0 || *input.EstimatedMinutes > 180 {
+		return invalid("预计用时需在 0 至 180 分钟之间。")
+	}
+	if input.Hint == nil {
+		input.Hint = g.TaskConfigs[input.ID].Hint
+	}
+	if input.Hint != nil {
+		hint, ok := bounded(*input.Hint, 0, 400)
+		if !ok {
+			return invalid("任务提示最多 400 字。")
+		}
+		input.Hint = &hint
+	}
 	publish := g.Published[input.ID]
 	if input.Published != nil {
 		publish = *input.Published
@@ -196,8 +218,14 @@ func (a *api) configureTask(_ *http.Request, _ pgx.Tx, g *room, _ player, now ti
 
 func (g *room) effectiveTask(id string, catalog map[string]task) (task, bool) {
 	if c, ok := g.TaskConfigs[id]; ok {
+		estimate := 0
+		if c.EstimatedMinutes != nil {
+			estimate = *c.EstimatedMinutes
+		} else if base, ok := catalog[id]; ok {
+			estimate = base.EstimatedMinutes
+		}
 		return task{ID: id, Title: c.Title, Category: c.Category, Prompt: c.Prompt, Points: *c.Points, Tags: c.Tags, EndsAt: c.EndsAt,
-			DurationMinutes: c.DurationMinutes, RewardCardID: c.RewardCardID, Penalty: c.Penalty}, true
+			DurationMinutes: c.DurationMinutes, RewardCardID: c.RewardCardID, Penalty: c.Penalty, EstimatedMinutes: estimate}, true
 	}
 	card, ok := catalog[id]
 	return card, ok
@@ -235,6 +263,12 @@ func configureCard(_ *http.Request, _ pgx.Tx, g *room, _ player, _ time.Time, ca
 		card.ID = id
 	} else if _, ok := g.Shop[card.ID]; !ok {
 		return missing()
+	}
+	if card.Effect == nil {
+		card.Effect = g.Shop[card.ID].Effect
+	}
+	if card.Effect != nil && *card.Effect != "" && *card.Effect != taskHintEffect {
+		return invalid("未知卡片效果。")
 	}
 	if g.Shop == nil {
 		g.Shop = make(map[string]marketplaceCard)
@@ -490,7 +524,7 @@ func (g *room) populateUpgrade(state *snapshot, viewer player, now time.Time, ev
 	for _, r := range state.Reviews {
 		if (viewer.Role == gm && r.Status == pending) || (viewer.Role != gm && (r.Status == rejected || r.Status == "draft") &&
 			(r.Kind == "task" || r.Kind == "purchase" || r.Kind == "capture")) {
-			if r.Kind == "task" && slices.ContainsFunc(state.Tasks, func(t taskView) bool { return t.ID == r.TaskID && (t.Expired || !t.Eligible) }) {
+			if viewer.Role != gm && r.Kind == "task" && slices.ContainsFunc(state.Tasks, func(t taskView) bool { return t.ID == r.TaskID && (t.Expired || !t.Eligible) }) {
 				continue
 			}
 			priority := 95

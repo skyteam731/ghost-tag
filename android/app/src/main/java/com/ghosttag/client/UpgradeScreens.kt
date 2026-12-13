@@ -85,6 +85,8 @@ internal fun CardsTab(modifier: Modifier, room: Room, state: PlayerState, model:
                     )
                 }
                 if (card.description.isNotBlank()) Text(card.description, style = MaterialTheme.typography.bodyLarge)
+                if (card.isTaskHint) Text("比赛进行中，可在已领取且带提示的任务中消耗 1 张，解锁该任务提示。",
+                    color = QuietInk, style = MaterialTheme.typography.bodyMedium)
                 if (!showInventory) {
                     Text("${card.price} 分" + if (quantity > 0) " · 已持有 $quantity 张" else "",
                         color = QuietInk, style = MaterialTheme.typography.bodyMedium)
@@ -98,7 +100,7 @@ internal fun CardsTab(modifier: Modifier, room: Room, state: PlayerState, model:
                         PrimaryAction(label, { confirmId = card.id }, Modifier.fillMaxWidth(), enabled = canBuy && affordable)
                     }
                     if (pending != null) {
-                        Text("已申请，等待主持人审核。审核通过后才扣积分。", style = MaterialTheme.typography.bodyMedium)
+                        Text("已申请，等待主持人审核。通过时按当时的卡价扣分。", style = MaterialTheme.typography.bodyMedium)
                     }
                     applications.sortedByDescending { it.status == "pending" }.forEach { application ->
                         TextButton(onClick = { model.openReview(application) }) {
@@ -111,9 +113,12 @@ internal fun CardsTab(modifier: Modifier, room: Room, state: PlayerState, model:
     }
     room.cards.firstOrNull { it.id == confirmId }?.let { card ->
         val waitlist = card.status == "waitlist"
-        ConfirmDialog(if (waitlist) "申请购买？" else "购买这张卡片？",
-            if (waitlist) "主持人通过后将扣除 ${card.price} 分，并把「${card.title}」发到卡包。"
-            else "将扣除 ${card.price} 分，并把「${card.title}」放入卡包。",
+        val details = when {
+            waitlist -> "当前价格 ${card.price} 分。主持人通过时按当时的卡价扣除个人积分，本队总分随实际扣分调整。"
+            card.price == 0 -> "这张卡免费，确认后将加入卡包。"
+            else -> "购买将扣除 ${card.price} 点个人积分，本队总分也会相应减少。"
+        }
+        ConfirmDialog(if (waitlist) "申请购买？" else "购买这张卡片？", details,
             if (waitlist) "提交申请" else "确认购买", { confirmId = null }) {
             confirmId = null
             model.buyCard(card)
@@ -201,15 +206,20 @@ private enum class LocationPermissionAction { ONCE, AUTO, PENALTY, LIVE_AUTO, LI
 internal fun LocationQuickStatus(room: Room?, model: PlayerModel) {
     val delivery by model.locationDelivery.collectAsStateWithLifecycle()
     val modes by LocationSharingService.modes.collectAsStateWithLifecycle()
-    val pending = delivery.pendingStop.isNotEmpty()
-    val public = !pending && room?.liveReportMode() == LiveReportMode.PUBLIC
+    val pending = delivery.sharingStopPending
+    val windowExitPending = room?.locationSharing?.publicActive == true && delivery.windowExitPending(room.liveWindowId)
+    val public = !pending && room?.liveReportMode(windowExitPending) == LiveReportMode.PUBLIC
     val legacyOwn = room?.let { !it.locationSharing.liveTracking && it.positions.any { pos -> pos.playerId == it.viewer.id } } == true
     val reporting = LocationSharingService.LIVE_REPORTING in modes || LocationSharingService.AUTO in modes
-    val showsShare = reporting || (room?.canSendLocations() == true && (legacyOwn || room.locationConsent ||
-        room.publicLocationConsent || room.liveAutoConsent || room.liveLocationJoined))
+    val preauthorized = room?.canAuthorizeLiveAuto() == true && room.phase == Phase.WAITING && room.liveAutoConsent
+    val showsShare = room?.locationSharing?.sharingDisabled != true && (reporting || preauthorized ||
+        (room?.canSendMapLocations() == true && (legacyOwn || room.locationConsent ||
+            room.publicLocationConsent || room.liveAutoConsent || room.liveLocationJoined)))
     if (!pending && !showsShare) return
     val label = when {
-        pending -> "发送已停止，等待服务器撤回"
+        pending -> "本机已停止，联网后自动撤回"
+        windowExitPending -> "本机已停止公开上报"
+        preauthorized -> "已授权自动定位 · 开赛后开始上报"
         public && LocationSharingService.LIVE_REPORTING in modes -> "上报给本房间的所有玩家"
         public -> "已授权全场共享 · 本机暂停发送"
         reporting && room == null -> "位置服务正在运行 · 等待同步受众"
@@ -238,11 +248,12 @@ internal fun LocationTab(modifier: Modifier, room: Room, state: PlayerState, mod
     val isSharing = LocationSharingService.AUTO in modes
     val isChecking = LocationSharingService.PENALTY in modes
     val sharing = room.locationSharing
-    val canShare = sharing.enabled && room.canSendLocations()
+    val canShare = sharing.enabled && room.canSendMapLocations()
     val publicationMode = sharing.publicationMode
     val hasOwnPosition = room.positions.any { it.playerId == room.viewer.id }
     val activePenalty = room.penalties.any { it.status == "active" }
-    val showLivePositions = sharing.liveTracking && sharing.publicActive && state.syncProblem == null
+    val showLivePositions = !sharing.sharingDisabled && sharing.liveTracking && sharing.publicActive && state.syncProblem == null
+    val showMap = showLivePositions || (sharing.sharingDisabled && room.canUseLocalMap())
     var elapsedSinceSnapshot by remember(state.roomReceivedAt) { mutableLongStateOf(0L) }
     LaunchedEffect(state.roomReceivedAt) {
         while (true) {
@@ -253,10 +264,11 @@ internal fun LocationTab(modifier: Modifier, room: Room, state: PlayerState, mod
     val roomTime = room.serverNow.plusMillis(elapsedSinceSnapshot)
     val liveCutoff = roomTime.minusSeconds(20L)
     val ownCutoff = roomTime.minusSeconds(90L)
-    val ownLive = room.liveReportMode() == LiveReportMode.PUBLIC && delivery.pendingStop.isEmpty()
+    val windowExitPending = sharing.publicActive && delivery.windowExitPending(room.liveWindowId)
+    val ownLive = room.liveReportMode(windowExitPending) == LiveReportMode.PUBLIC && !delivery.sharingStopPending
     val visibleLivePositions = room.positions.filter {
         when {
-            it.playerId == room.viewer.id -> delivery.pendingStop.isEmpty() &&
+            it.playerId == room.viewer.id -> !delivery.sharingStopPending && !windowExitPending &&
                 it.updatedAt?.isAfter(if (ownLive) liveCutoff else ownCutoff) == true
             else -> showLivePositions && it.updatedAt?.isAfter(liveCutoff) == true
         }
@@ -265,32 +277,37 @@ internal fun LocationTab(modifier: Modifier, room: Room, state: PlayerState, mod
         showLivePositions && ownLive && it.updatedAt?.isAfter(liveCutoff) == true
     }?.copy(nickname = room.viewer.nickname)
     val localMapMarker = state.mapSelf?.takeIf {
-        it.playerId == room.viewer.id && showLivePositions && it.updatedAt?.isAfter(Instant.now().minusSeconds(60)) == true
+        it.playerId == room.viewer.id && showMap && it.updatedAt?.isAfter(Instant.now().minusSeconds(60)) == true
     }
     val mapPositions = visibleLivePositions.filterNot { it.playerId == room.viewer.id } +
         listOfNotNull(listOfNotNull(localMapMarker, ownMarker,
             visibleLivePositions.firstOrNull { ownLive && it.playerId == room.viewer.id })
             .maxByOrNull { it.updatedAt ?: Instant.MIN })
     var confirmPublication by rememberSaveable(room.code, canShare, publicationMode) { mutableStateOf(false) }
-    var liveConfirmation by rememberSaveable(room.code, sharing.publicActive) { mutableStateOf<LiveLocationConsent?>(null) }
+    var liveConfirmation by rememberSaveable(room.code, sharing.publicActive, sharing.sharingDisabled, room.liveWindowId) {
+        mutableStateOf<LiveLocationConsent?>(null)
+    }
     var permissionAction by rememberSaveable(room.code) { mutableStateOf<LocationPermissionAction?>(null) }
-    val canChangeSharing = state.busy == null && permissionAction == null && delivery.pendingStop.isEmpty()
-    fun start(action: LocationPermissionAction) {
+    var permissionWindowId by rememberSaveable(room.code) { mutableStateOf<String?>(null) }
+    val canChangeSharing = state.busy == null && permissionAction == null && !delivery.sharingStopPending
+    fun start(action: LocationPermissionAction, windowId: String?) {
         when (action) {
             LocationPermissionAction.AUTO -> model.setLocationConsent(true)
             LocationPermissionAction.PENALTY -> model.setLocationConsent(true, penalty = true)
             LocationPermissionAction.ONCE -> model.shareLocationOnce()
             LocationPermissionAction.LIVE_AUTO -> model.setLiveLocationConsent(LiveLocationConsent.AUTO, true)
-            LocationPermissionAction.LIVE_JOIN -> model.setLiveLocationConsent(LiveLocationConsent.JOIN, true)
+            LocationPermissionAction.LIVE_JOIN -> model.setLiveLocationConsent(LiveLocationConsent.JOIN, true, windowId)
             LocationPermissionAction.LIVE_RESUME -> model.resumeLiveLocation()
             LocationPermissionAction.MAP_ONLY -> model.locateOnMapOnly()
         }
     }
     val requestPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
         val pending = permissionAction ?: return@rememberLauncherForActivityResult
+        val windowId = permissionWindowId
         permissionAction = null
+        permissionWindowId = null
         if (context.hasLocationPermission(precise = pending == LocationPermissionAction.PENALTY)) {
-            start(pending)
+            start(pending, windowId)
         } else {
             model.locationError(when (pending) {
                 LocationPermissionAction.PENALTY -> "区域校验需要精确定位权限，可在系统设置中开启。"
@@ -299,11 +316,12 @@ internal fun LocationTab(modifier: Modifier, room: Room, state: PlayerState, mod
             })
         }
     }
-    fun request(action: LocationPermissionAction) {
+    fun request(action: LocationPermissionAction, windowId: String? = null) {
         if (context.hasLocationPermission(precise = action == LocationPermissionAction.PENALTY)) {
-            start(action)
+            start(action, windowId)
         } else {
             permissionAction = action
+            permissionWindowId = windowId
             requestPermission.launch(arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION))
         }
     }
@@ -311,22 +329,13 @@ internal fun LocationTab(modifier: Modifier, room: Room, state: PlayerState, mod
         item { SectionTitle("位置共享") }
         item { CommonFeedback(state) }
         item { DeliveryStatus(room, state, delivery, elapsedSinceSnapshot) }
-        if (sharing.liveTracking) {
+        if (sharing.sharingDisabled) {
+            item { EmptyText("主持人已关闭位置共享。") }
+        } else if (sharing.liveTracking) {
             item {
-                LiveLocationControls(room, LocationSharingService.LIVE_REPORTING in modes, canChangeSharing,
-                    { liveConfirmation = it }, { model.setLiveLocationConsent(it, false) },
+                LiveLocationControls(room, LocationSharingService.LIVE_REPORTING in modes, canChangeSharing, windowExitPending,
+                    { liveConfirmation = it }, { model.setLiveLocationConsent(it, false, room.liveWindowId) },
                     { request(LocationPermissionAction.LIVE_RESUME) })
-            }
-            if (showLivePositions) {
-                item { LivePositionsMap(room, mapPositions) }
-                item {
-                    GameCard {
-                        Text("这项定位只在本机地图显示。", style = MaterialTheme.typography.bodyMedium)
-                        SecondaryAction(if (state.mapLocating) "正在定位…" else if (localMapMarker == null) "显示我的位置" else "刷新我的位置",
-                            { request(LocationPermissionAction.MAP_ONLY) }, Modifier.fillMaxWidth(),
-                            enabled = !state.mapLocating && room.viewer.active && permissionAction == null)
-                    }
-                }
             }
         } else {
             item {
@@ -359,6 +368,17 @@ internal fun LocationTab(modifier: Modifier, room: Room, state: PlayerState, mod
                             SecondaryAction("撤回已上报位置", { model.setLocationConsent(false) }, Modifier.fillMaxWidth(), enabled = canChangeSharing)
                         }
                     }
+                }
+            }
+        }
+        if (showMap) {
+            item { LivePositionsMap(room, mapPositions) }
+            item {
+                GameCard {
+                    Text("这项定位只在本机地图显示。", style = MaterialTheme.typography.bodyMedium)
+                    SecondaryAction(if (state.mapLocating) "正在定位…" else if (localMapMarker == null) "显示我的位置" else "刷新我的位置",
+                        { request(LocationPermissionAction.MAP_ONLY) }, Modifier.fillMaxWidth(),
+                        enabled = !state.mapLocating && room.viewer.active && permissionAction == null)
                 }
             }
         }
@@ -411,21 +431,23 @@ internal fun LocationTab(modifier: Modifier, room: Room, state: PlayerState, mod
                     if (isChecking) {
                         SecondaryAction("停止区域校验", { model.setLocationConsent(false, penalty = true) }, Modifier.fillMaxWidth(), enabled = state.busy == null)
                     } else {
-                        PrimaryAction("授权并开始区域校验", { request(LocationPermissionAction.PENALTY) }, Modifier.fillMaxWidth(), enabled = canChangeSharing)
+                        PrimaryAction("授权并开始区域校验", { request(LocationPermissionAction.PENALTY) }, Modifier.fillMaxWidth(),
+                            enabled = state.busy == null && permissionAction == null && LocationSharingService.PENALTY !in delivery.pendingStop)
                         if (room.penaltyLocationConsent) SecondaryAction("撤回区域校验授权",
                             { model.setLocationConsent(false, penalty = true) }, Modifier.fillMaxWidth(), enabled = state.busy == null)
                     }
                 }
             }
         }
-        if (canShare || (sharing.liveTracking && room.canSendLocations())) {
+        if (canShare || (sharing.liveTracking && room.canSendMapLocations())) {
             val showPublic = if (sharing.liveTracking) showLivePositions else sharing.publicActive
             val ownOnly = (sharing.liveTracking || publicationMode != null) && !showPublic
             val positions = when {
                 sharing.liveTracking -> visibleLivePositions
                 ownOnly -> room.positions.filter { it.playerId == room.viewer.id }
                 else -> room.positions
-            }.sortedWith(compareBy<Position> { it.playerId != room.viewer.id }.thenBy { it.nickname }.thenBy { it.playerId })
+            }.filterNot { delivery.sharingStopPending && it.playerId == room.viewer.id }
+                .sortedWith(compareBy<Position> { it.playerId != room.viewer.id }.thenBy { it.nickname }.thenBy { it.playerId })
             item { SectionTitle(if (ownOnly) "我的上报位置" else "可查看的位置") }
             if (positions.isEmpty()) item { EmptyText("目前没有可查看的位置。") }
             items(positions, key = Position::playerId) { position ->
@@ -453,15 +475,16 @@ internal fun LocationTab(modifier: Modifier, room: Room, state: PlayerState, mod
         }
     }
     val consent = liveConfirmation
-    if (consent != null && sharing.liveTracking && room.canSendLocations() &&
-        (consent != LiveLocationConsent.JOIN || (sharing.publicActive && room.liveLocationEligible))) {
+    if (consent != null && sharing.liveTracking &&
+        (if (consent == LiveLocationConsent.AUTO) room.canAuthorizeLiveAuto()
+            else room.canSendMapLocations() && sharing.publicActive && room.liveLocationEligible)) {
         val automatic = consent == LiveLocationConsent.AUTO
         ConfirmDialog(if (automatic) "开启自动定位？" else "加入本次实时共享？",
-            if (automatic) "公开时段外，约每 30 秒仅向主持人发送位置。公开开启时会自动加入，约每 5 秒向房间内所有玩家共享。锁屏后仍可上报，你可以随时停止。"
+            if (automatic) "开赛后才会定位。公开时段外，约每 30 秒仅向主持人发送位置。进入开放给你的公开时段后，约每 5 秒向房间内所有玩家共享。开始上报后可在锁屏时继续，你可以随时停止。"
             else "本次公开期间，约每 5 秒向房间内所有玩家共享位置。锁屏后仍可上报，你可以随时退出。",
             if (automatic) "开启自动定位" else "加入实时共享", { liveConfirmation = null }) {
             liveConfirmation = null
-            request(if (automatic) LocationPermissionAction.LIVE_AUTO else LocationPermissionAction.LIVE_JOIN)
+            request(if (automatic) LocationPermissionAction.LIVE_AUTO else LocationPermissionAction.LIVE_JOIN, room.liveWindowId)
         }
     }
 }
@@ -483,7 +506,7 @@ private fun DeliveryStatus(room: Room, state: PlayerState, delivery: LocationDel
             else "最近发送成功 · ${LiveSampleTime.format(sentAt)}" + if (expired) " · 已过期" else "",
             color = QuietInk, style = MaterialTheme.typography.bodyMedium)
         val issue = when {
-            delivery.pendingStop.isNotEmpty() -> "本机已停止发送。网络恢复后可以重试撤回。"
+            delivery.sharingStopPending -> "本机已停止发送。网络恢复后会自动撤回。"
             state.syncProblem != null -> "当前房间同步中断，无法确认服务器收到的新位置。"
             else -> delivery.issue?.label
         }
@@ -496,12 +519,13 @@ private fun LiveLocationControls(
     room: Room,
     reporting: Boolean,
     canChange: Boolean,
+    windowExitPending: Boolean,
     onEnable: (LiveLocationConsent) -> Unit,
     onDisable: (LiveLocationConsent) -> Unit,
     onResume: () -> Unit
 ) {
     val sharing = room.locationSharing
-    val mode = room.liveReportMode()
+    val mode = room.liveReportMode(windowExitPending)
     val start = sharing.startsAt
     val end = sharing.endsAt
     GameCard {
@@ -514,6 +538,9 @@ private fun LiveLocationControls(
         }
         Text(windowStatus, style = MaterialTheme.typography.bodyLarge)
         Text(when {
+            room.phase == Phase.WAITING -> "比赛开始前，本机不会定位或发送位置。"
+            windowExitPending && room.liveWindowId != null -> "本机已停止公开上报。联网后会撤回这次公开。"
+            windowExitPending -> "本机已停止公开上报。旧版房间无法在断线后确认这次公开。"
             mode != null && !reporting -> "本机已暂停上报。"
             mode == LiveReportMode.PUBLIC -> "约每 5 秒向房间内所有玩家共享你的位置。"
             mode == LiveReportMode.HOST_ONLY -> "约每 30 秒向主持人发送你的位置。"
@@ -521,26 +548,34 @@ private fun LiveLocationControls(
             sharing.publicActive -> "你可以查看参与者的位置，加入后才会共享你的位置。"
             else -> "本机当前未上报位置。"
         }, color = QuietInk, style = MaterialTheme.typography.bodyMedium)
-        if (room.canSendLocations()) {
+        if (room.canSendMapLocations()) {
             if (mode != null && !reporting) {
                 PrimaryAction("恢复本机上报", onResume, Modifier.fillMaxWidth(), enabled = canChange)
             }
             if (sharing.publicActive) {
-                if (room.liveLocationJoined) {
+                if (windowExitPending && room.liveWindowId == null) {
+                    SecondaryAction("重新加入本次公开", { onEnable(LiveLocationConsent.JOIN) },
+                        Modifier.fillMaxWidth(), enabled = canChange && room.liveLocationEligible)
+                } else if (room.liveLocationJoined && !windowExitPending) {
                     SecondaryAction("退出本次公开", { onDisable(LiveLocationConsent.JOIN) }, Modifier.fillMaxWidth(), enabled = canChange)
-                } else {
+                } else if (!windowExitPending) {
                     PrimaryAction(if (room.liveLocationEligible) "加入本次公开" else "本次暂不可加入",
                         { onEnable(LiveLocationConsent.JOIN) }, Modifier.fillMaxWidth(), enabled = canChange && room.liveLocationEligible)
                 }
             }
+        }
+        if (room.canAuthorizeLiveAuto()) {
             if (room.liveAutoConsent) {
-                Text("自动定位已开启。进入开放给你的公开时段后会自动加入。", color = QuietInk, style = MaterialTheme.typography.bodyMedium)
-                SecondaryAction("关闭自动定位", { onDisable(LiveLocationConsent.AUTO) }, Modifier.fillMaxWidth(), enabled = canChange)
+                if (room.phase != Phase.WAITING) Text("自动定位已开启。进入开放给你的公开时段后会自动加入。",
+                    color = QuietInk, style = MaterialTheme.typography.bodyMedium)
+                SecondaryAction(if (room.phase == Phase.WAITING) "取消自动定位授权" else "关闭自动定位",
+                    { onDisable(LiveLocationConsent.AUTO) }, Modifier.fillMaxWidth(), enabled = canChange)
                 if (room.liveLocationJoined) {
                     SecondaryAction("停止全部位置上报", { onDisable(LiveLocationConsent.STOP) }, Modifier.fillMaxWidth(), enabled = canChange)
                 }
             } else {
-                SecondaryAction("开启自动定位", { onEnable(LiveLocationConsent.AUTO) }, Modifier.fillMaxWidth(), enabled = canChange)
+                SecondaryAction(if (room.phase == Phase.WAITING) "授权开赛后自动定位" else "开启自动定位",
+                    { onEnable(LiveLocationConsent.AUTO) }, Modifier.fillMaxWidth(), enabled = canChange)
             }
         }
     }
