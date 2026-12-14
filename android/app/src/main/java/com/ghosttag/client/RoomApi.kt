@@ -49,7 +49,8 @@ internal data class GameTask(
     val id: String, val title: String, val category: String, val prompt: String, val points: Int,
     val published: Boolean, val claimed: Boolean, val tags: List<String>, val endsAt: Instant?,
     val rewardCardId: String?, val eligible: Boolean, val expired: Boolean,
-    val estimatedMinutes: Int? = null, val hintAvailable: Boolean = false, val hint: String? = null
+    val estimatedMinutes: Int? = null, val hintAvailable: Boolean = false, val hint: String? = null,
+    val teamOnce: Boolean = false, val teamTaken: Boolean = false
 )
 internal data class Notice(val id: String, val message: String, val createdAt: Instant?, val attachments: List<Attachment>, val packetClaimed: Boolean)
 internal data class Attachment(val kind: String, val id: String?, val name: String?, val latitude: Double?, val longitude: Double?,
@@ -66,7 +67,7 @@ internal data class Position(val playerId: String, val nickname: String, val lat
 internal data class ZonePenalty(val id: String, val taskId: String, val status: String, val endsAt: Instant?, val latitude: Double,
     val longitude: Double, val radiusMeters: Int)
 internal enum class PublicationMode {
-    MANUAL, AUTOMATIC;
+    MANUAL, AUTOMATIC, ROUNDS;
 
     companion object {
         fun parse(value: String?) = entries.firstOrNull { it.name.equals(value, ignoreCase = true) }
@@ -118,7 +119,10 @@ internal data class Room(
     val penaltyLocationConsent: Boolean,
     val liveLocationEligible: Boolean,
     val readyPlayerIds: Set<String>? = null,
-    val liveWindowId: String? = null
+    val liveWindowId: String? = null,
+    val skipSharePending: Boolean = false,
+    val skipShareActive: Boolean = false,
+    val stayUntil: Instant? = null
 )
 
 internal class ApiError(val status: Int, val code: String, message: String) : IOException(message)
@@ -279,7 +283,7 @@ internal class RoomApi {
     }
 }
 
-private fun JSONObject.toRoom(): Room {
+internal fun JSONObject.toRoom(): Room {
     val scores = getJSONObject("scores")
     val sharing = optJSONObject("locationSharing")
     val sharingDisabled = sharing?.optBoolean("sharingDisabled") == true
@@ -302,7 +306,7 @@ private fun JSONObject.toRoom(): Room {
                 it.optJSONArray("tags").strings(), it.instant("endsAt"), it.nullableString("rewardCardId"),
                 it.optBoolean("eligible", true), it.optBoolean("expired"),
                 it.optInt("estimatedMinutes").takeIf { minutes -> minutes > 0 }, it.optBoolean("hintAvailable"),
-                it.nullableString("hint"))
+                it.nullableString("hint"), it.optBoolean("teamOnce"), it.optBoolean("teamTaken"))
         },
         notices = optJSONArray("announcements").objects {
             Notice(it.getString("id"), it.getString("message"), it.instant("createdAt"),
@@ -363,7 +367,10 @@ private fun JSONObject.toRoom(): Room {
         penaltyLocationConsent = optBoolean("penaltyLocationConsent"),
         liveLocationEligible = optBoolean("liveLocationEligible", true),
         readyPlayerIds = optJSONArray("readyPlayerIds")?.strings()?.toSet(),
-        liveWindowId = nullableString("liveWindowId")
+        liveWindowId = nullableString("liveWindowId"),
+        skipSharePending = optBoolean("skipSharePending"),
+        skipShareActive = optBoolean("skipShareActive"),
+        stayUntil = instant("stayUntil")
     )
 }
 

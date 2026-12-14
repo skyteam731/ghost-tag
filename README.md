@@ -1,5 +1,9 @@
 # 鬼抓人
 
+**[下载 0.2.8](https://github.com/skyteam731/ghost-tag/releases/tag/v0.2.8)** · [主持速查](docs/GM-0.2.8.md) · [规则与兼容性](docs/RELEASE-0.2.8.md)
+
+本版新增分轮位置共享、免共享卡、积分补给、原地滞留和每队限次任务。建议服务端、主持台和玩家端一起升级。
+
 一款供私人活动使用的城市任务赛。主持人在 Mac 建房，玩家用 iPhone 或 Android 加入。两队开赛后可以领卡、提交凭证、购买卡片并接收主持人公告。鬼队提交抓捕报告，由主持人核查。一条报告确认即判鬼队获胜。整局截止后先处理已有抓捕报告，其余情况按阵营总分结算，同分判平。
 
 ## 快速试玩
@@ -67,7 +71,7 @@ docker compose exec -T db pg_dump -U ghosttag ghosttag > ghosttag-$(date +%F).sq
 
 请将数据库备份保存到服务器以外的安全位置并定期做恢复演练。普通重启、更新使用 `docker compose down` 或 `docker compose up`；**不要随意运行 `docker compose down -v`**，它会删除数据库和 Caddy 的持久卷。
 
-项目提供的 `GhostTag-Linux-0.2.7.tar.gz` 和 `apply-host-upgrade.sh` 是既有 systemd/Nginx 安装的专用升级包，并非通用新装脚本。新服务器优先使用上面的 Compose 部署方式。超过 200 MiB 的公告附件还要确认 CDN、云防火墙或额外反向代理没有更低的请求体限制；应用单文件上限为 256 MiB。
+项目提供的 `GhostTag-Linux-0.2.8.tar.gz` 和 `apply-host-upgrade.sh` 是既有 systemd/Nginx 安装的专用升级包，并非通用新装脚本。新服务器优先使用上面的 Compose 部署方式。超过 200 MiB 的公告附件还要确认 CDN、云防火墙或额外反向代理没有更低的请求体限制；应用单文件上限为 256 MiB。
 
 ## 客户端安装与使用
 
@@ -75,9 +79,9 @@ docker compose exec -T db pg_dump -U ghosttag ghosttag > ghosttag-$(date +%F).sq
 
 | 平台 | 当前附件 | 安装与启动 |
 | --- | --- | --- |
-| macOS 主持端 | `GhostTagGM-macOS-0.2.7.zip` | 解压并打开 `GhostTagGM.app`。若系统拦截未公证测试包，在 Finder 中按住 Control 点击应用并选择“打开”。 |
-| Android 玩家端 | `GhostTag-Android-0.2.7-test.apk` | 下载 APK 后按 Android 提示允许本次安装来源，完成安装并打开。它以项目测试证书签名，用于测试分发。 |
-| iPhone 玩家端 | 暂无可下载的 IPA/TestFlight 包 | 用 Xcode 16 或更新版本打开 `apple/iOS/GhostTagPlayer.xcodeproj`，选择 `GhostTagPlayer` scheme、设置自己的 Apple Developer 签名团队后构建到设备。 |
+| macOS 主持端 | `GhostTagGM-0.2.8-universal.zip` | 解压并打开 `GhostTagGM.app`。若系统拦截未公证测试包，在 Finder 中按住 Control 点击应用并选择“打开”。 |
+| Android 玩家端 | `GhostTag-Android-0.2.8-test.apk` | 下载 APK 后按 Android 提示允许本次安装来源，完成安装并打开。它以项目测试证书签名，用于测试分发。 |
+| iPhone 玩家端 | 仅提供 iOS 模拟器 ZIP，无真机 IPA 或 TestFlight | 用 Xcode 16 或更新版本打开 `apple/iOS/GhostTagPlayer.xcodeproj`，选择 `GhostTagPlayer` scheme、设置自己的 Apple Developer 签名团队后构建到设备。 |
 
 **主持人开房**：输入 HTTPS 服务器地址和部署时配置的 `GM_SECRET`，创建房间，设置时长与鬼的数量。把六位邀请码和 HTTPS 地址提供给玩家。主持端可发布任务和公告、审核任务/抓捕/卡片申请、管理玩家、位置共享并控制比赛。主持密钥不要交给玩家。
 
@@ -116,7 +120,7 @@ docker compose exec -T db pg_dump -U ghosttag ghosttag > ghosttag-$(date +%F).sq
 
 ## 下载构建
 
-最新 Android 测试 APK、macOS 裁判端压缩包、Linux 服务端升级包和对应源码压缩包请在 GitHub 的 Releases 页面下载。本次 Android、macOS 和 Linux 发布包均为 0.2.7。Android 安装包以项目测试证书签名，仅供本项目测试分发。
+最新 Android 测试 APK、macOS 裁判端压缩包、Linux 服务端升级包和对应源码压缩包请在 GitHub 的 Releases 页面下载。本次 Android、macOS 和 Linux 发布包均为 0.2.8。Android 安装包以项目测试证书签名，仅供本项目测试分发。
 
 ## V2 规则与接口
 

@@ -428,11 +428,17 @@ func (a *api) publishTask(g *room, id string, now time.Time) error {
 	return nil
 }
 
-func (a *api) claim(r *http.Request, _ pgx.Tx, g *room, viewer player, _ time.Time, _ emptyInput) error {
+func (a *api) claim(r *http.Request, _ pgx.Tx, g *room, viewer player, now time.Time, _ emptyInput) error {
+	if err := g.checkStay(viewer.ID, now); err != nil {
+		return err
+	}
 	return g.claim(viewer.ID, r.PathValue("id"))
 }
 
-func (a *api) submit(r *http.Request, tx pgx.Tx, g *room, viewer player, _ time.Time, input submitInput) error {
+func (a *api) submit(r *http.Request, tx pgx.Tx, g *room, viewer player, now time.Time, input submitInput) error {
+	if err := g.checkStay(viewer.ID, now); err != nil {
+		return err
+	}
 	answer, valid := bounded(input.Answer, 1, 1000)
 	if !valid {
 		return invalid("请填写 1 到 1000 字的任务凭证。")
@@ -592,6 +598,9 @@ func (a *api) announce(_ *http.Request, _ pgx.Tx, g *room, _ player, now time.Ti
 func (a *api) leave(_ *http.Request, _ pgx.Tx, g *room, viewer player, _ time.Time, _ emptyInput) error {
 	g.findPlayer(viewer.ID).Active = false
 	delete(g.Ready, viewer.ID)
+	delete(g.SkipNext, viewer.ID)
+	delete(g.SkipWindow, viewer.ID)
+	delete(g.StayUntil, viewer.ID)
 	delete(g.Positions, viewer.ID)
 	delete(g.LocationConsent, viewer.ID)
 	delete(g.PublicLocationConsent, viewer.ID)

@@ -139,7 +139,7 @@ struct RoomLocationContent: View {
                         VStack(alignment: .leading, spacing: 6) {
                             HStack {
                                 Button("\(position.nickname) · \(role(for: position)?.label ?? "玩家")") { focus = position }
-                                    .buttonStyle(.link)
+                                    .buttonStyle(.borderless)
                                 Spacer()
                                 CoordinateLink(name: "外部地图", latitude: position.latitude, longitude: position.longitude)
                             }

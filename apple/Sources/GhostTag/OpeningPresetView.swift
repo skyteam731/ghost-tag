@@ -162,7 +162,7 @@ struct ExportOpeningPreset: View {
             do { try savePreset(template) }
             catch { message = error.localizedDescription }
         }
-        .help("仅保存基础赛制和可用的内置任务编号。限定时段或名单的共享会改成手动发起。")
+        .help("仅保存基础赛制和可用的内置任务编号。分轮、限时或指定名单的共享在导出后改为手动发起。")
         .alert("预设未保存", isPresented: Binding(get: { message != nil }, set: { if !$0 { message = nil } })) {
             Button("关闭") {}
         } message: { Text(message ?? "") }

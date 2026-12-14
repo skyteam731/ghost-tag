@@ -69,6 +69,7 @@ struct GMTaskEditor: View {
     @State private var estimatedMinutes = 0
     @State private var hint = ""
     @State private var points = 10
+    @State private var teamOnce = false
     @State private var rewardCard = ""
     @State private var deadline = Deadline.none
     @State private var date = Date.now.addingTimeInterval(600)
@@ -96,6 +97,7 @@ struct GMTaskEditor: View {
         _estimatedMinutes = State(initialValue: task.estimatedMinutes ?? 0)
         _hint = State(initialValue: task.hint ?? "")
         _points = State(initialValue: task.points)
+        _teamOnce = State(initialValue: task.teamOnce == true)
         _rewardCard = State(initialValue: task.rewardCardId ?? "")
         _published = State(initialValue: task.published && !copying)
         if let value = task.durationMinutes, value > 0 {
@@ -124,6 +126,23 @@ struct GMTaskEditor: View {
     var body: some View {
         GMEditorShell(title: copying ? "复制任务" : task == nil ? "新建任务" : "编辑任务", session: session) {
             Panel {
+                if task == nil {
+                    Menu("从城市追逐预设填写", systemImage: "tram") {
+                        ForEach(["站牌侦探", "路线挑战", "城市支线", "双队博弈"], id: \.self) { group in
+                            Menu(group) {
+                                ForEach(CityTaskPreset.all.filter { $0.category == group }, id: \.title) { choice in
+                                    Button("\(choice.title) · \(choice.points) 分 · \(choice.minutes) 分钟") {
+                                        title = choice.title; prompt = choice.prompt
+                                        hint = choice.hint; category = choice.category
+                                        estimatedMinutes = choice.minutes; points = choice.points
+                                        rewardCard = ""; published = false
+                                        teamOnce = choice.category == "双队博弈"
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 editorText("任务名称", text: $title)
                 editorText("分类", text: $category)
                 editorText("标签（逗号分隔）", text: $tags)
@@ -144,6 +163,8 @@ struct GMTaskEditor: View {
             }
             Panel {
                 SectionTitle("任务奖励")
+                Toggle("每队限一份通过的答案", isOn: $teamOnce)
+                if teamOnce { Text("队友送审后占用名额，撤回或驳回后释放。").font(.callout).foregroundStyle(.secondary) }
                 cardPicker("奖励卡片", empty: "使用积分奖励", selection: $rewardCard, cards: room.cards ?? [])
                 if rewardCard.isEmpty { integerField("奖励积分", value: $points) }
             }
@@ -159,10 +180,11 @@ struct GMTaskEditor: View {
                 if deadline != .none, hasZone { zoneFields }
             }
             Panel {
+                if let validationMessage { Text(validationMessage).font(.callout).foregroundStyle(.secondary) }
                 Toggle("向玩家发布", isOn: $published)
                 Button("保存任务", systemImage: "checkmark") { Task { await save() } }
                     .buttonStyle(.borderedProminent).controlSize(.large)
-                    .disabled(!valid || session.busy || session.room?.canConfigure == false)
+                    .disabled(validationMessage != nil || session.busy || session.room?.canConfigure == false)
             }
         }
     }
@@ -184,17 +206,25 @@ struct GMTaskEditor: View {
         }
     }
 
-    private var valid: Bool {
-        guard (1...80).contains(title.trimmed.unicodeScalars.count),
-              (1...1200).contains(prompt.trimmed.unicodeScalars.count),
-              (1...24).contains(category.trimmed.unicodeScalars.count),
-              (0...180).contains(estimatedMinutes), hint.trimmed.unicodeScalars.count <= 400,
-              tagList.count <= 8, tagList.allSatisfy({ $0.unicodeScalars.count <= 20 }),
-              !rewardCard.isEmpty || (0...10000).contains(points) else { return false }
-        if deadline == .absolute, !(Date.now...Date.now.addingTimeInterval(604800)).contains(date) { return false }
-        if deadline == .relative, !(1...720).contains(minutes) { return false }
-        guard deadline != .none, hasZone else { return true }
-        return zonePayload != nil
+    private var validationMessage: String? {
+        if title.trimmed.isEmpty { return "请填写任务名称" }
+        if title.trimmed.unicodeScalars.count > 80 { return "任务名称最多 80 字" }
+        if !(1...24).contains(category.trimmed.unicodeScalars.count) { return "分类需填写 1 至 24 字" }
+        if tagList.count > 8 || tagList.contains(where: { $0.unicodeScalars.count > 20 }) {
+            return "最多 8 个标签，每个最多 20 字"
+        }
+        if prompt.trimmed.isEmpty { return "请填写任务说明" }
+        if prompt.trimmed.unicodeScalars.count > 1200 { return "任务说明最多 1200 字" }
+        if !(0...180).contains(estimatedMinutes) { return "预计耗时应为 0 至 180 分钟" }
+        if hint.trimmed.unicodeScalars.count > 400 { return "提示最多 400 字" }
+        if rewardCard.isEmpty && !(0...10000).contains(points) { return "奖励应为 0 至 10000 分" }
+        if deadline == .absolute, !(Date.now...Date.now.addingTimeInterval(604800)).contains(date) {
+            return "截止时刻应在未来 7 天内"
+        }
+        if deadline == .relative, !(1...720).contains(minutes) { return "发布后计时应为 1 至 720 分钟" }
+        if teamOnce, deadline != .none, hasZone { return "每队限次与个人区域处罚只能选择一种" }
+        if deadline != .none, hasZone, zonePayload == nil { return "请检查区域范围、时长和处罚设置" }
+        return nil
     }
 
     private var zonePayload: [String: Any]? {
@@ -209,7 +239,7 @@ struct GMTaskEditor: View {
     private func save() async {
         var body: [String: Any] = [
             "title": title.trimmed, "prompt": prompt.trimmed, "category": category.trimmed, "tags": tagList,
-            "points": rewardCard.isEmpty ? points : 0, "rewardCardId": rewardCard, "published": published
+            "teamOnce": teamOnce, "points": rewardCard.isEmpty ? points : 0, "rewardCardId": rewardCard, "published": published
         ]
         if let task, !copying { body["id"] = task.id }
         if estimatedMinutes > 0 || (!copying && task?.estimatedMinutes != nil) {
@@ -249,6 +279,26 @@ struct GMCardEditor: View {
             Panel {
                 if card == nil {
                     Menu("从预设填写", systemImage: "text.badge.plus") {
+                        Button("线索票 · 1 分（自动）") {
+                            preset("线索票", "选择已领取且带提示的任务，使用后解锁本题提示。", price: 1, effect: "taskHint")
+                        }
+                        Button("免共享卡 · 4 分") {
+                            preset("免共享卡", "免除下一次入选的整轮公开共享，不影响独立区域核验。", price: 4, effect: "skipShare")
+                        }
+                        Button("积分补给 · 仅奖励") {
+                            preset("积分补给", "使用后获得 3 分，计入本队总分。", price: 0, effect: "bonus3")
+                        }
+                        Button("原地滞留 · 5 分") {
+                            preset("原地滞留", "指定一名在场对手，3 分钟内暂停领取与送审任务。可移动到安全处并保存草稿。", price: 5, effect: "stay3")
+                        }
+                        Menu("城市追逐 · 主持人核验") {
+                            ForEach(CityCardPreset.manual, id: \.title) { choice in
+                                Button("\(choice.title) · \(choice.price) 分") {
+                                    preset(choice.title, "主持人核验：" + choice.detail, price: choice.price)
+                                }
+                            }
+                        }
+                        Divider()
                         Button("补给券") { preset("补给券", "向主持人出示，领取本局约定的补给。", price: 10) }
                         Button("提示券") { preset("提示券", "使用一张，解锁一项已领取任务的提示。", price: 15, effect: "taskHint") }
                         Button("活动资格") { preset("活动资格", "向主持人出示，登记参加本局约定的附加活动。", price: 0) }
@@ -256,19 +306,26 @@ struct GMCardEditor: View {
                 }
                 editorText("卡片名称", text: $title)
                 TextField("卡片说明", text: $description, axis: .vertical).lineLimit(2...6).textFieldStyle(.roundedBorder)
-                integerField("价格（积分）", value: $price)
+                if effect != "bonus3" { integerField("价格（积分）", value: $price) }
                 Picker("卡片效果", selection: $effect) {
                     Text("无自动效果").tag("")
                     Text("解锁任务提示").tag("taskHint")
+                    Text("免下一轮共享").tag("skipShare")
+                    Text("获得 3 分").tag("bonus3")
+                    Text("对手滞留 3 分钟").tag("stay3")
                 }
-                Picker("状态", selection: $status) {
-                    ForEach(CardAvailability.allCases) { option in Text(option.label).tag(option) }
-                }.pickerStyle(.segmented)
-                CardStatusPill(status: status)
+                if effect == "bonus3" {
+                    Text("仅作奖励发放，无法购买。").foregroundStyle(.secondary)
+                } else {
+                    Picker("状态", selection: $status) {
+                        ForEach(CardAvailability.allCases) { option in Text(option.label).tag(option) }
+                    }.pickerStyle(.segmented)
+                    CardStatusPill(status: status)
+                }
                 Button("保存卡片", systemImage: "checkmark") { Task { await save() } }
                     .buttonStyle(.borderedProminent).controlSize(.large)
                     .disabled(session.busy || !(1...80).contains(title.trimmed.unicodeScalars.count)
-                              || description.unicodeScalars.count > 600 || !(0...10000).contains(price))
+                              || description.unicodeScalars.count > 600 || (effect != "bonus3" && !(0...10000).contains(price)))
             }
         }
     }
@@ -282,7 +339,7 @@ struct GMCardEditor: View {
     }
 
     private func save() async {
-        var body: [String: Any] = ["title": title.trimmed, "description": description.trimmed, "price": price, "status": status.rawValue]
+        var body: [String: Any] = ["title": title.trimmed, "description": description.trimmed, "price": effect == "bonus3" ? 0 : price, "status": effect == "bonus3" ? "blocked" : status.rawValue]
         if let card { body["id"] = card.id }
         if !effect.isEmpty || card?.effect != nil { body["effect"] = effect }
         if await session.action("/v2/cards", body, success: "卡片已保存。") { dismiss() }
@@ -312,6 +369,7 @@ struct GMPlayerEditor: View {
     @State private var reason = ""
 
     private var currentRoom: RoomSnapshot { session.room ?? room }
+    private var currentPlayer: Player { currentRoom.players.first { $0.id == player.id } ?? player }
     private var settings: GMPlayerSettings? { currentRoom.playerSettings?.first { $0.playerId == player.id } }
 
     init(session: GameSession, room: RoomSnapshot, player: Player) {
@@ -436,13 +494,42 @@ struct GMPlayerEditor: View {
             Text("\(used ? "已使用" : "可用") · \(count) 张")
             Spacer()
             Button("编辑数量") { openCard(id, "编辑数量", "edit", status: status, count: count, quantity: count) }
-            Button(used ? "恢复一张" : "使用一张") {
-                openCard(id, used ? "恢复一张" : "标记一张已使用", used ? "restore" : "use", status: status, count: count)
+            if let effect = currentRoom.cards?.first(where: { $0.id == id })?.effect,
+               ["skipShare", "bonus3", "stay3"].contains(effect) {
+                if used { Text("已结算").foregroundStyle(.secondary) }
+                else {
+                    activateButton(id, effect: effect, count: count)
+                        .disabled(currentRoom.status != .active || !currentPlayer.active)
+                }
+            } else {
+                Button(used ? "恢复一张" : "使用一张") {
+                    openCard(id, used ? "恢复一张" : "标记一张已使用", used ? "restore" : "use", status: status, count: count)
+                }
             }
             Button("删除", role: .destructive) {
                 openCard(id, used ? "删除全部已使用卡片" : "删除全部可用卡片", "delete", status: status, count: count)
             }
         }.disabled(!currentRoom.canConfigure || session.busy)
+    }
+
+    @ViewBuilder private func activateButton(_ id: String, effect: String, count: Int) -> some View {
+        if effect == "stay3" {
+            let opponents = currentRoom.players.filter { $0.active && $0.role != currentPlayer.role && [.human, .ghost].contains($0.role) }
+            Menu("选择对手") {
+                ForEach(opponents) { opponent in
+                    Button(opponent.nickname) { play(id, effect, count, opponent) }
+                }
+            }.disabled(opponents.isEmpty)
+        } else {
+            Button(effect == "bonus3" ? "使用并加 3 分" : "免下一轮共享") { play(id, effect, count, nil) }
+        }
+    }
+
+    private func play(_ id: String, _ effect: String, _ count: Int, _ target: Player?) {
+        let label = target.map { "对 " + $0.nickname + " 使用滞留卡" } ?? (effect == "bonus3" ? "使用并加 3 分" : "免下一轮共享")
+        operation = .init(label: label, itemName: currentRoom.cardName(id),
+                          fields: ["cardId": id, "cardOperation": "activate", "playEffect": effect,
+                                   "expectedCardQuantity": count, "targetId": target?.id ?? ""])
     }
 
     private func openTask(_ task: GameTask, label: String, key: String, value: Bool) {
@@ -539,6 +626,7 @@ struct GMLocationSettings: View {
     let room: RoomSnapshot
     @State private var enabled: Bool
     @State private var interval: Int
+    @State private var roomSharing: Bool
     @State private var publicationMode: String
     @State private var scheduled: Bool
     @State private var startsAt: Date
@@ -551,6 +639,7 @@ struct GMLocationSettings: View {
         self.room = room
         _enabled = State(initialValue: room.locationSharing?.enabled == true)
         _interval = State(initialValue: room.locationSharing?.intervalMinutes ?? 1)
+        _roomSharing = State(initialValue: room.locationSharing?.sharingDisabled != true)
         _publicationMode = State(initialValue: room.locationSharing?.publicationMode ?? "manual")
         _scheduled = State(initialValue: room.locationSharing?.startsAt != nil)
         _startsAt = State(initialValue: room.locationSharing?.startsAt.flatMap(RoomSnapshot.date) ?? .now.addingTimeInterval(600))
@@ -563,14 +652,29 @@ struct GMLocationSettings: View {
         VStack(alignment: .trailing) {
             Form {
                 Section("房间位置共享") {
-                    Toggle("启用全场共享", isOn: $enabled)
+                    Toggle("允许房间位置回传", isOn: $roomSharing)
+                    if !roomSharing { Text("保存后会清除房间共享坐标和共享授权，独立区域核验不受影响。").font(.callout) }
+                    Toggle("启用全场共享", isOn: $enabled).disabled(!roomSharing)
                     if room.locationSharing?.liveTracking != true {
                         Stepper("自动回传间隔 \(interval) 分钟", value: $interval, in: 1...60)
                     }
                     Picker("全场共享方式", selection: $publicationMode) {
                         Text("手动开始与结束").tag("manual")
-                        Text("比赛期间自动展示").tag("automatic")
+                        Text("自动展示").tag("automatic")
+                        Text("分轮公开").tag("rounds")
                     }.pickerStyle(.segmented)
+                    .onChange(of: publicationMode) { mode in
+                        if mode == "rounds", ![5,10,20,30].contains(interval) { interval = room.durationMinutes <= 30 ? 5 : 20 }
+                    }
+                    if publicationMode == "rounds" {
+                        Picker("公开间隔", selection: $interval) {
+                            ForEach([5,10,20,30], id: \.self) { n in Text("\(n) 分钟").tag(n) }
+                        }.pickerStyle(.segmented)
+                        Text("开赛、恢复或更改间隔后，等一个间隔再公开 1 分钟。暂停时关闭本轮。")
+                        if interval * 60 >= room.remainingSeconds {
+                            Text("按剩余比赛时间，将没有下一轮公开。").foregroundStyle(.orange)
+                        }
+                    }
                     if publicationMode == "automatic", room.locationSharing?.liveTracking == true {
                         Toggle("指定开始和结束时间", isOn: $scheduled)
                         if scheduled {
@@ -603,7 +707,7 @@ struct GMLocationSettings: View {
                 Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
                 Button("保存") {
                     Task {
-                        var payload: [String: Any] = ["enabled": enabled, "intervalMinutes": interval,
+                        var payload: [String: Any] = ["enabled": roomSharing && enabled, "sharingDisabled": !roomSharing, "intervalMinutes": interval,
                             "publicationMode": publicationMode,
                             "publicActive": room.locationSharing?.publicationMode == "manual" && room.locationSharing?.publicActive == true]
                         if (session.room ?? room).liveLocationEligible != nil {
@@ -613,7 +717,7 @@ struct GMLocationSettings: View {
                                 payload["participantIds"] = selectedPlayers.intersection(activeIDs).sorted()
                             }
                         }
-                        if publicationMode == "automatic", scheduled, room.locationSharing?.liveTracking == true {
+                        if roomSharing, publicationMode == "automatic", scheduled, room.locationSharing?.liveTracking == true {
                             let formatter = ISO8601DateFormatter()
                             payload["startsAt"] = formatter.string(from: startsAt)
                             payload["endsAt"] = formatter.string(from: endsAt)
@@ -624,7 +728,7 @@ struct GMLocationSettings: View {
                         }
                     }
                 }.buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
-                    .disabled(session.busy || !room.canConfigure || (publicationMode == "automatic" && scheduled && endsAt <= startsAt))
+                    .disabled(session.busy || !room.canConfigure || (roomSharing && publicationMode == "automatic" && scheduled && endsAt <= startsAt))
             }.padding()
         }.frame(width: 530, height: 550)
     }

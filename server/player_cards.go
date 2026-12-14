@@ -53,6 +53,9 @@ func (g *room) managePlayerCard(playerID, note string, in playerChange) error {
 	if !ok {
 		return invalid("请从房间的卡片目录选择卡片。")
 	}
+	if cityEffect(card) != "" && (in.CardOperation == "use" || in.CardOperation == "restore") {
+		return invalid("效果卡需单独发动，不能用恢复库存撤销已生效的结果。")
+	}
 	available := g.Inventory[playerID][card.ID]
 	used := g.UsedInventory[playerID][card.ID]
 	status := in.CardStatus

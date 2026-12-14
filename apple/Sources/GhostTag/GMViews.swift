@@ -314,6 +314,7 @@ struct GMRoomView: View {
         guard let sharing = room.locationSharing, sharing.sharingDisabled != true else { return "位置共享已关闭" }
         if !sharing.enabled { return sharing.liveTracking == true ? "位置共享 · 仅主持人可见" : "位置共享已关闭" }
         return switch sharing.publicationMode {
+        case "rounds": "分轮公开 · 每 \(sharing.intervalMinutes) 分钟"
         case "manual": "全场共享 · 手动开启"
         case "automatic": sharing.startsAt == nil ? "全场共享 · 比赛期间开放" : "全场共享 · 按时段开放"
         default: "位置共享 · 队友和主持人"
@@ -587,6 +588,9 @@ struct GMRoomView: View {
                             Text(card.title).font(.headline)
                             Text("\(card.price) 积分").foregroundStyle(.secondary)
                             if !card.description.isEmpty { Text(card.description) }
+                            if let effect = card.effect, let label = ["bonus3":"仅奖励 · +3 分", "skipShare":"免下一轮共享", "stay3":"对手滞留 3 分钟"][effect] {
+                                Text(label).font(.callout).foregroundStyle(.secondary)
+                            }
                             if card.effect == "taskHint" {
                                 Label("可解锁任务提示", systemImage: "lightbulb")
                                     .font(.callout).foregroundStyle(.secondary)
@@ -607,6 +611,9 @@ struct GMRoomView: View {
                 let sharing = room.locationSharing
                 StatusPill(text: sharing?.publicActive == true ? "全场共享进行中" : "全场共享未开启", symbol: "location")
                 if sharing?.enabled == true, sharing?.publicationMode != nil {
+                    if let sharing, sharing.publicationMode == "rounds" {
+                        Text("每 \(sharing.intervalMinutes) 分钟公开 1 分钟")
+                    }
                     if let ids = sharing?.participantIds { Text("指定名单 · \(ids.count) 名玩家") }
                     else { Text("房间内所有玩家均可加入") }
                     if let start = sharing?.startsAt.flatMap(RoomSnapshot.date), start > .now {
@@ -632,7 +639,9 @@ struct GMRoomView: View {
                         get: { room.liveLocationJoined == true },
                         set: { enabled in
                             Task {
-                                await session.action("/v2/location/consent", ["scope": "liveJoin", "enabled": enabled])
+                                var request: [String: Any] = ["scope": "liveJoin", "enabled": enabled]
+                                if let id = room.liveWindowId { request["windowId"] = id }
+                                await session.action("/v2/location/consent", request)
                             }
                         }
                     )).disabled(session.busy)

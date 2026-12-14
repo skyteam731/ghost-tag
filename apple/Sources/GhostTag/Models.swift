@@ -98,6 +98,9 @@ struct RoomSnapshot: Decodable {
     let todos: [RoomTodo]?
     let positions: [SharedPosition]?
     let penalties: [ZonePenalty]?
+    let skipSharePending: Bool?
+    let skipShareActive: Bool?
+    let stayUntil: String?
     let locationSharing: LocationSettings?
     let publicLocationConsent: Bool?
     let liveWindowId: String?
@@ -177,6 +180,8 @@ struct Scores: Decodable {
 }
 
 struct GameTask: Decodable, Identifiable, Hashable {
+    let teamOnce: Bool?
+    let teamTaken: Bool?
     let id: String
     let title: String
     let category: String

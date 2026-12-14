@@ -183,7 +183,11 @@ internal class PlayerModel(application: Application) : AndroidViewModel(applicat
     }
 
     fun claim(task: GameTask) {
-        val session = state.value.session ?: return
+        val current = state.value
+        val session = current.session ?: return
+        val room = current.room ?: return
+        if (!room.viewerCanPlay() || room.isStayRestricted() || current.syncProblem != null ||
+            room.tasks.none { it.id == task.id && it.published && it.eligible && !it.expired && !it.claimed }) return
         action("正在领取…") {
             mutate(session, listOf("tasks", task.id, "claim"), JSONObject(), synchronize = true)
             mutableState.update { it.copy(success = "已领取任务") }
@@ -434,6 +438,27 @@ internal class PlayerModel(application: Application) : AndroidViewModel(applicat
         }
     }
 
+    fun activateCard(card: MarketCard, targetId: String? = null) {
+        val current = state.value
+        val session = current.session ?: return
+        val room = current.room ?: return
+        val effect = card.effect?.takeIf { it in setOf("skipShare", "bonus3", "stay3") } ?: return
+        val quantity = room.inventory[card.id] ?: 0
+        if (!room.viewerCanPlay() || current.syncProblem != null || quantity < 1 ||
+            (effect == "stay3" && (targetId == null || room.players.none { it.id == targetId && it.isOpponentOf(room.viewer) }))) return
+        action("正在使用卡片…") {
+            val body = JSONObject().put("playEffect", effect).put("expectedCardQuantity", quantity).apply {
+                if (effect == "stay3") put("targetId", targetId)
+            }
+            mutate(session, listOf("v2", "cards", card.id, "activate"), body, synchronize = true)
+            mutableState.update { it.copy(success = when (effect) {
+                "skipShare" -> "已使用跳过共享卡，将跳过下一轮公开共享"
+                "bonus3" -> "已使用加分卡，获得 3 分"
+                else -> "已对目标玩家使用停留卡，对方 3 分钟内不能领取或送审任务"
+            }) }
+        }
+    }
+
     fun claimPacket(notice: Notice) {
         val session = state.value.session ?: return
         action("正在领取…") {
@@ -491,7 +516,7 @@ internal class PlayerModel(application: Application) : AndroidViewModel(applicat
         val session = state.value.session ?: return
         val room = state.value.room ?: return
         val app = getApplication<Application>()
-        if (!room.canSendMapLocations() || !room.locationSharing.enabled || LocationReports.state.value.sharingStopPending) {
+        if (room.skipShareActive || !room.canSendMapLocations() || !room.locationSharing.enabled || LocationReports.state.value.sharingStopPending) {
             showError("当前无法上报位置。")
             return
         }
@@ -957,11 +982,12 @@ internal fun Room.canAuthorizeLiveAuto() = locationSharing.liveTracking && !loca
     viewer.active && (phase == Phase.WAITING || canSendLocations())
 
 internal fun Room.canUseLocalMap() = viewer.active && (locationSharing.publicActive || locationSharing.sharingDisabled)
+internal fun Room.isStayRestricted() = stayUntil?.isAfter(serverNow) == true
 
 internal fun ReviewEditorState.canSubmit(room: Room): Boolean {
     if ((status != null && status != "draft" && status != "rejected") || !room.viewerCanPlay()) return false
     return when (kind) {
-        "task" -> answer.isNotBlank() && room.tasks.any { it.id == taskId && it.claimed && it.eligible && !it.expired } &&
+        "task" -> !room.isStayRestricted() && answer.isNotBlank() && room.tasks.any { it.id == taskId && it.published && it.claimed && it.eligible && !it.expired } &&
             room.reviews.none { it.id != id && it.kind == "task" && it.taskId == taskId && it.status in setOf("pending", "approved") }
         "capture" -> room.viewer.role == Role.GHOST && hasPhoto &&
             room.players.any { it.id == targetId && it.active && it.role == Role.HUMAN } &&

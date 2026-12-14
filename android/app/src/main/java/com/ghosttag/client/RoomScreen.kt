@@ -227,7 +227,7 @@ private fun GameTab(
                     (task == null || (task.eligible && !task.expired)) && room.viewerCanPlay()
             } == true
             "location" -> room.canSendLocations() && if (todo.targetId == "sharing") {
-                !room.locationSharing.sharingDisabled && room.locationSharing.enabled &&
+                !room.skipShareActive && !room.locationSharing.sharingDisabled && room.locationSharing.enabled &&
                     !room.liveLocationJoined && !room.liveAutoConsent && !room.locationConsent &&
                     (!room.locationSharing.publicActive || room.liveLocationEligible)
             } else room.penalties.any { it.id == todo.targetId && it.status == "active" }
@@ -356,7 +356,10 @@ private fun NextStep(
                             style = MaterialTheme.typography.bodyMedium)
                     }
                 }
-                if (task != null) {
+                if (room.isStayRestricted()) {
+                    Text("原地滞留至 ${MatchTime.format(room.stayUntil)}，可继续写草稿。")
+                    SecondaryAction("查看任务", { navigate("TASKS", null) }, Modifier.fillMaxWidth())
+                } else if (task != null) {
                     Text(task.title, style = MaterialTheme.typography.titleMedium)
                     val reward = task.rewardCardId?.let { cardId -> room.cards.firstOrNull { it.id == cardId }?.title ?: "卡片" }
                         ?: "${task.points} 分"

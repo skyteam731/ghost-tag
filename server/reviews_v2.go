@@ -20,7 +20,12 @@ type reviewEdit struct {
 	Photo    *string `json:"photo,omitempty"`
 }
 
-func (a *api) saveReview(r *http.Request, tx pgx.Tx, g *room, viewer player, _ time.Time, in reviewEdit) error {
+func (a *api) saveReview(r *http.Request, tx pgx.Tx, g *room, viewer player, now time.Time, in reviewEdit) error {
+	if in.Kind == "task" && in.Action == "submit" {
+		if err := g.checkStay(viewer.ID, now); err != nil {
+			return err
+		}
+	}
 	if !configurable(g) {
 		return wrongPhase()
 	}
@@ -173,10 +178,20 @@ func (a *api) saveReview(r *http.Request, tx pgx.Tx, g *room, viewer player, _ t
 	if err != nil {
 		return err
 	}
+	team := ""
+	if record.Kind == "task" && record.Status == pending && g.teamOnce(record.TaskID) {
+		team = viewer.Role
+		for _, previous := range g.Submissions {
+			if previous.ID == record.ID && previous.Status == pending {
+				team = previous.Team
+				break
+			}
+		}
+	}
 	g.removeReview(record.ID)
 	g.addReview(record)
 	if record.Kind == "task" {
-		g.Submissions = append(g.Submissions, submission{ID: record.ID, TaskID: record.TaskID, PlayerID: viewer.ID, Status: record.Status})
+		g.Submissions = append(g.Submissions, submission{ID: record.ID, Team: team, TaskID: record.TaskID, PlayerID: viewer.ID, Status: record.Status})
 	} else {
 		g.Captures = append(g.Captures, capture{ID: record.ID, GhostID: viewer.ID, TargetID: record.TargetID, Status: record.Status})
 	}
@@ -233,7 +248,7 @@ func (a *api) decideReview(r *http.Request, tx pgx.Tx, g *room, viewer player, n
 		}
 		if in.Decision == "approve" {
 			card := g.Shop[record.CardID]
-			if card.Status == "blocked" || g.findPlayer(record.PlayerID).Score < card.Price {
+			if card.Status == "blocked" || cityEffect(card) == "bonus3" || g.findPlayer(record.PlayerID).Score < card.Price {
 				return invalid("卡片停售或这名玩家的积分不足。")
 			}
 			g.grantCard(record.PlayerID, card.ID, 1)

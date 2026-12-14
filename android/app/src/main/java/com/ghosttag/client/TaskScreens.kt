@@ -71,7 +71,7 @@ internal fun TasksTab(modifier: Modifier, room: Room, state: PlayerState, model:
         relevant && (query.isEmpty() || (listOf(task.title, task.category, task.prompt) + task.tags)
             .any { it.contains(query, ignoreCase = true) })
     }.sortedWith(compareBy<GameTask>({ it.expired }, { !it.eligible }, { it.endsAt ?: Instant.MAX }))
-    val canPlay = room.viewerCanPlay() && state.syncProblem == null
+    val canPlay = room.viewerCanPlay() && !room.isStayRestricted() && state.syncProblem == null
     val hintCard = room.taskHintCards().firstOrNull()
     val listState = rememberLazyListState()
     LaunchedEffect(targetId) {
@@ -97,7 +97,10 @@ internal fun TasksTab(modifier: Modifier, room: Room, state: PlayerState, model:
                 }
             }
         }
-        item { CommonFeedback(state) }
+        item {
+            CommonFeedback(state)
+            if (room.isStayRestricted()) Text("滞留期间可编辑草稿，结束后可领取和送审。")
+        }
         if (tasks.isEmpty()) item {
             EmptyText(when {
                 published.isEmpty() -> "主持人还没有发布任务。"
@@ -121,6 +124,7 @@ internal fun TasksTab(modifier: Modifier, room: Room, state: PlayerState, model:
                     }
                     Tag("${task.points} 分")
                 }
+                if (task.teamOnce) Text(if (task.teamTaken) "队友已送审或完成本题。" else "每队限一份通过的答案。", color = QuietInk)
                 Text(task.prompt, style = MaterialTheme.typography.bodyLarge)
                 task.estimatedMinutes?.let { Text("预计 $it 分钟", color = QuietInk, style = MaterialTheme.typography.bodyMedium) }
                 if (due != null) Text(if (task.expired) "已于 $due 结束" else "$due 截止",
@@ -144,7 +148,7 @@ internal fun TasksTab(modifier: Modifier, room: Room, state: PlayerState, model:
                         Modifier.fillMaxWidth(), enabled = state.busy == null)
                     task.expired && due == null -> Tag("已截止", CanvasWhite, QuietInk)
                     task.expired && review == null -> Unit
-                    !task.eligible -> Tag("未分配给你", CanvasWhite, QuietInk)
+                    !task.eligible -> Tag(if (task.teamTaken) "队友已提交" else "未分配给你", CanvasWhite, QuietInk)
                     review != null -> SecondaryAction("查看审核", { model.openReview(review) }, Modifier.fillMaxWidth(), enabled = state.busy == null)
                     task.claimed && room.phase in setOf(Phase.ACTIVE, Phase.PAUSED) ->
                         PrimaryAction("填写凭证", { model.editTask(task.id) }, Modifier.fillMaxWidth(), enabled = state.busy == null)

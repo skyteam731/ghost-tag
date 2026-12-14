@@ -12,6 +12,8 @@ import android.provider.Settings
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -52,8 +54,9 @@ private val LiveSampleTime = DateTimeFormatter.ofPattern("HH:mm:ss", Locale.SIMP
 
 @Composable
 internal fun CardsTab(modifier: Modifier, room: Room, state: PlayerState, model: PlayerModel, targetId: String?) {
-    var showInventory by rememberSaveable { mutableStateOf(false) }
-    var confirmId by rememberSaveable { mutableStateOf<String?>(null) }
+    var showInventory by rememberSaveable(room.code) { mutableStateOf(false) }
+    var confirmId by rememberSaveable(room.code, showInventory) { mutableStateOf<String?>(null) }
+    var targetPlayerId by rememberSaveable(room.code, confirmId) { mutableStateOf<String?>(null) }
     val canBuy = room.viewerCanPlay() && state.busy == null && state.syncProblem == null
     val entries = room.cards.filter { !showInventory || (room.inventory[it.id] ?: 0) > 0 }
         .sortedByDescending { it.id == targetId }
@@ -69,6 +72,19 @@ internal fun CardsTab(modifier: Modifier, room: Room, state: PlayerState, model:
             }
         }
         item { CommonFeedback(state) }
+        if (room.skipSharePending || room.skipShareActive) item {
+            GameCard {
+                SectionTitle("公开共享状态")
+                Text(if (room.skipShareActive) "跳过共享卡正在生效：本轮公开位置共享已暂停，后台位置上报也已暂停。独立区域授权不受影响。"
+                    else "跳过共享卡已排队，将跳过下一轮入选的整轮公开共享。")
+            }
+        }
+        room.stayUntil?.takeIf { it.isAfter(room.serverNow) }?.let { until -> item {
+            GameCard {
+                SectionTitle("停留限制")
+                Text("你暂时不能领取或送审任务，限制至 ${MatchTime.format(until)}。仍可移动，也可继续保存草稿。")
+            }
+        } }
         if (entries.isEmpty()) item { EmptyText(if (showInventory) "卡包里暂时没有卡片。" else "主持人还没有上架卡片。") }
         items(entries, key = MarketCard::id) { card ->
             val quantity = room.inventory[card.id] ?: 0
@@ -87,6 +103,18 @@ internal fun CardsTab(modifier: Modifier, room: Room, state: PlayerState, model:
                 if (card.description.isNotBlank()) Text(card.description, style = MaterialTheme.typography.bodyLarge)
                 if (card.isTaskHint) Text("比赛进行中，可在已领取且带提示的任务中消耗 1 张，解锁该任务提示。",
                     color = QuietInk, style = MaterialTheme.typography.bodyMedium)
+                if (showInventory && quantity > 0 && card.effect in setOf("skipShare", "bonus3", "stay3")) {
+                    val effectText = when (card.effect) {
+                        "skipShare" -> "使用后跳过下一轮入选的整轮公开共享。"
+                        "bonus3" -> "仅作奖励发放，使用后个人与本队各增加 3 分。"
+                        else -> "选择一名对手；对方 3 分钟内不能领取或送审任务，但仍可移动和保存草稿。"
+                    }
+                    Text(effectText, color = QuietInk, style = MaterialTheme.typography.bodyMedium)
+                    val queued = card.effect == "skipShare" && (room.skipSharePending || room.skipShareActive)
+                    val noTarget = card.effect == "stay3" && room.players.none { it.isOpponentOf(room.viewer) }
+                    PrimaryAction(if (queued) "免共享已生效" else if (noTarget) "暂无在场对手" else "使用卡片",
+                        { confirmId = card.id }, Modifier.fillMaxWidth(), enabled = canBuy && !queued && !noTarget)
+                }
                 if (!showInventory) {
                     Text("${card.price} 分" + if (quantity > 0) " · 已持有 $quantity 张" else "",
                         color = QuietInk, style = MaterialTheme.typography.bodyMedium)
@@ -111,7 +139,39 @@ internal fun CardsTab(modifier: Modifier, room: Room, state: PlayerState, model:
             }
         }
     }
-    room.cards.firstOrNull { it.id == confirmId }?.let { card ->
+    room.cards.firstOrNull { showInventory && it.id == confirmId && it.effect in setOf("skipShare", "bonus3", "stay3") }?.let { card ->
+        val target = room.players.firstOrNull { it.id == targetPlayerId && it.isOpponentOf(room.viewer) }
+        val body = when (card.effect) {
+            "skipShare" -> "确认消耗 1 张卡，将跳过下一轮入选的整轮公开共享。"
+            "bonus3" -> "确认消耗 1 张卡并获得 3 分。"
+            else -> if (target == null) "确认消耗 1 张卡。请选择一名在场对手；对方 3 分钟内不能领取或送审任务，但仍可移动和保存草稿。" else
+                "确认对 ${target.nickname} 使用停留卡？对方 3 分钟内不能领取或送审任务，但仍可移动和保存草稿。"
+        }
+        if (card.effect != "stay3") {
+            ConfirmDialog("使用「${card.title}」？", body, "确认使用", { confirmId = null }) {
+                confirmId = null
+                model.activateCard(card)
+            }
+        } else {
+            androidx.compose.material3.AlertDialog(
+                onDismissRequest = { confirmId = null; targetPlayerId = null },
+                title = { Text("选择目标玩家") },
+                text = { Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("对方 3 分钟内不能领取或送审任务，可移动并保存草稿。")
+                    room.players.filter { it.isOpponentOf(room.viewer) }.forEach { player ->
+                        FilterChip(selected = targetPlayerId == player.id, onClick = { targetPlayerId = player.id },
+                            label = { Text(player.nickname) })
+                    }
+                } },
+                confirmButton = { androidx.compose.material3.TextButton(onClick = {
+                    val selected = room.players.firstOrNull { it.id == targetPlayerId && it.isOpponentOf(room.viewer) }
+                    if (selected != null) { confirmId = null; targetPlayerId = null; model.activateCard(card, selected.id) }
+                }, enabled = target != null) { Text("确认使用") } },
+                dismissButton = { androidx.compose.material3.TextButton(onClick = { confirmId = null; targetPlayerId = null }) { Text("取消") } }
+            )
+        }
+    }
+    room.cards.firstOrNull { !showInventory && it.id == confirmId }?.let { card ->
         val waitlist = card.status == "waitlist"
         val details = when {
             waitlist -> "当前价格 ${card.price} 分。主持人通过时按当时的卡价扣除个人积分，本队总分随实际扣分调整。"
@@ -125,6 +185,9 @@ internal fun CardsTab(modifier: Modifier, room: Room, state: PlayerState, model:
         }
     }
 }
+
+internal fun Player.isOpponentOf(owner: Player) = active && id != owner.id &&
+    ((role == Role.HUMAN && owner.role == Role.GHOST) || (role == Role.GHOST && owner.role == Role.HUMAN))
 
 internal fun String.cardStatusLabel(): String = when (this) {
     "available" -> "直接购买"
@@ -220,6 +283,7 @@ internal fun LocationQuickStatus(room: Room?, model: PlayerModel) {
         pending -> "本机已停止，联网后自动撤回"
         windowExitPending -> "本机已停止公开上报"
         preauthorized -> "已授权自动定位 · 开赛后开始上报"
+        room?.skipShareActive == true -> "本轮免共享 · 公开和后台上报已暂停"
         public && LocationSharingService.LIVE_REPORTING in modes -> "上报给本房间的所有玩家"
         public -> "已授权全场共享 · 本机暂停发送"
         reporting && room == null -> "位置服务正在运行 · 等待同步受众"
@@ -388,6 +452,7 @@ internal fun LocationTab(modifier: Modifier, room: Room, state: PlayerState, mod
                     Text("向房间公开我的位置", style = MaterialTheme.typography.titleMedium)
                     Text(when (publicationMode) {
                         PublicationMode.MANUAL -> if (sharing.publicActive) "主持人已公开实时位置。" else "主持人尚未公开实时位置。"
+                        PublicationMode.ROUNDS -> "每 ${sharing.intervalMinutes} 分钟公开 1 分钟。"
                         PublicationMode.AUTOMATIC -> if (sharing.publicActive) "当前正在自动公开实时位置。" else "主持人已设置自动公开。"
                     }, style = MaterialTheme.typography.bodyMedium)
                     if (room.publicLocationConsent) {
@@ -537,10 +602,13 @@ private fun LiveLocationControls(
             else -> "当前无公开共享。"
         }
         Text(windowStatus, style = MaterialTheme.typography.bodyLarge)
+        if (sharing.enabled && sharing.publicationMode == PublicationMode.ROUNDS) Text("每 ${sharing.intervalMinutes} 分钟公开 1 分钟")
+        if (room.skipSharePending) Text("下一轮入选时免共享。")
         Text(when {
             room.phase == Phase.WAITING -> "比赛开始前，本机不会定位或发送位置。"
             windowExitPending && room.liveWindowId != null -> "本机已停止公开上报。联网后会撤回这次公开。"
             windowExitPending -> "本机已停止公开上报。旧版房间无法在断线后确认这次公开。"
+            room.skipShareActive -> "本轮免共享，已暂停公开和后台上报。"
             mode != null && !reporting -> "本机已暂停上报。"
             mode == LiveReportMode.PUBLIC -> "约每 5 秒向房间内所有玩家共享你的位置。"
             mode == LiveReportMode.HOST_ONLY -> "约每 30 秒向主持人发送你的位置。"
@@ -552,7 +620,7 @@ private fun LiveLocationControls(
             if (mode != null && !reporting) {
                 PrimaryAction("恢复本机上报", onResume, Modifier.fillMaxWidth(), enabled = canChange)
             }
-            if (sharing.publicActive) {
+            if (sharing.publicActive && !room.skipShareActive) {
                 if (windowExitPending && room.liveWindowId == null) {
                     SecondaryAction("重新加入本次公开", { onEnable(LiveLocationConsent.JOIN) },
                         Modifier.fillMaxWidth(), enabled = canChange && room.liveLocationEligible)

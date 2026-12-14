@@ -99,16 +99,20 @@ internal enum class LiveReportMode(val wireValue: String, val intervalMillis: Lo
 }
 
 internal fun Room.liveReportMode(windowExitPending: Boolean = false): LiveReportMode? = when {
-    !locationSharing.liveTracking || !canSendMapLocations() -> null
+    skipShareActive || !locationSharing.liveTracking || !canSendMapLocations() -> null
     locationSharing.publicActive && liveLocationJoined && liveLocationEligible -> LiveReportMode.PUBLIC.takeUnless { windowExitPending }
     liveAutoConsent -> LiveReportMode.HOST_ONLY
     else -> null
 }
 
+internal fun Room.waitForShareResume() =
+    skipShareActive && liveAutoConsent && locationSharing.liveTracking && canSendMapLocations()
+
 private data class LiveTrackingPolicy(
     val session: Session,
     val mode: LiveReportMode?,
     val windowId: String?,
+    val waitingForRoundEnd: Boolean,
     val revision: Long,
     val serverNow: Instant,
     val refreshAt: Long
@@ -191,7 +195,7 @@ class LocationSharingService : Service() {
                 val room = api.room(session)
                 val allowed = if (penalty) room.phase == Phase.ACTIVE && room.penaltyLocationConsent &&
                     room.penalties.any { it.status == "active" }
-                else !room.locationSharing.liveTracking && !room.locationSharing.sharingDisabled &&
+                else !room.skipShareActive && !room.locationSharing.liveTracking && !room.locationSharing.sharingDisabled &&
                     room.locationSharing.enabled && room.locationConsent
                 if (!room.canSendLocations() || !allowed) break
                 val interval = if (penalty) 6_000L else room.locationSharing.intervalMinutes * 60_000L
@@ -240,6 +244,14 @@ class LocationSharingService : Service() {
                 }
                 val policy = livePolicy(session, forceRefresh) ?: return
                 forceRefresh = false
+                if (policy.waitingForRoundEnd) {
+                    // Keep an already authorized session alive without requesting a location fix.
+                    lastMode = null
+                    withTimeoutOrNull((policy.refreshAt - SystemClock.elapsedRealtime()).coerceAtLeast(100L)) {
+                        liveTracking.first { it?.session != session || !it.waitingForRoundEnd }
+                    }
+                    continue
+                }
                 val mode = policy.mode ?: return
                 val now = SystemClock.elapsedRealtime()
                 if (mode != lastMode) nextSampleAt = now
@@ -319,7 +331,7 @@ class LocationSharingService : Service() {
             .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP).putExtra("destination", "LOCATION"), PendingIntent.FLAG_IMMUTABLE)
         return Notification.Builder(this, channel).setSmallIcon(R.drawable.ic_notification).setOngoing(true)
             .setContentTitle(when (mode) {
-                LIVE_REPORTING -> "正在上报比赛位置"
+                LIVE_REPORTING -> "比赛位置服务已开启"
                 PENALTY -> "正在进行区域校验"
                 else -> "正在自动共享位置"
             })
@@ -355,7 +367,7 @@ class LocationSharingService : Service() {
             val sharing = room.locationSharing
             val transition = listOfNotNull(sharing.startsAt, sharing.endsAt).filter { it.isAfter(room.serverNow) }.minOrNull()
             val refreshIn = transition?.let { Duration.between(room.serverNow, it).toMillis().coerceIn(0L, 30_000L) } ?: 30_000L
-            liveTracking.value = LiveTrackingPolicy(session, room.liveReportMode(), room.liveWindowId, room.revision, room.serverNow,
+            liveTracking.value = LiveTrackingPolicy(session, room.liveReportMode(), room.liveWindowId, room.waitForShareResume(), room.revision, room.serverNow,
                 SystemClock.elapsedRealtime() + refreshIn)
         }
 

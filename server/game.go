@@ -47,6 +47,8 @@ type task struct {
 }
 
 type taskView struct {
+	TeamOnce  bool `json:"teamOnce,omitempty"`
+	TeamTaken bool `json:"teamTaken,omitempty"`
 	task
 	Published     bool   `json:"published"`
 	Claimed       bool   `json:"claimed"`
@@ -73,6 +75,7 @@ type announcement struct {
 }
 
 type submission struct {
+	Team     string `json:"team,omitempty"`
 	ID       string `json:"id"`
 	TaskID   string `json:"taskId"`
 	PlayerID string `json:"playerId"`
@@ -107,6 +110,9 @@ type scores struct {
 
 // The compact aggregate is locked per room. Credentials and evidence are stored separately.
 type room struct {
+	SkipNext               map[string]time.Time
+	SkipWindow             map[string]bool
+	StayUntil              map[string]time.Time
 	Code                   string
 	Name                   string
 	Status                 string
@@ -147,6 +153,9 @@ type room struct {
 }
 
 type snapshot struct {
+	SkipSharePending       bool                 `json:"skipSharePending,omitempty"`
+	SkipShareActive        bool                 `json:"skipShareActive,omitempty"`
+	StayUntil              *time.Time           `json:"stayUntil,omitempty"`
 	RulesVersion           int                  `json:"rulesVersion"`
 	Code                   string               `json:"code"`
 	Name                   string               `json:"name"`
@@ -262,6 +271,7 @@ func (g *room) view(viewer player, now time.Time, catalog []task, evidence map[s
 		}
 		state.ReadyPlayerIDs = &ids
 	}
+	g.cityNotices(&state, viewer, now)
 	for index := range state.Announcements {
 		entry := &state.Announcements[index]
 		entry.PacketClaimed = g.PacketClaims[entry.ID][viewer.ID]
@@ -273,8 +283,9 @@ func (g *room) view(viewer player, now time.Time, catalog []task, evidence map[s
 			if viewer.Role == gm {
 				hint = configuredHint
 			}
-			state.Tasks = append(state.Tasks, taskView{task: card, Published: g.Published[card.ID], Claimed: g.Claims[viewer.ID][card.ID],
-				Eligible: g.eligible(viewer.ID, card.ID), Expired: g.Expired[card.ID], HintAvailable: configuredHint != "", Hint: hint})
+			taken := g.teamTaken(viewer.ID, card.ID)
+			state.Tasks = append(state.Tasks, taskView{task: card, TeamOnce: g.teamOnce(card.ID), TeamTaken: taken, Published: g.Published[card.ID], Claimed: g.Claims[viewer.ID][card.ID],
+				Eligible: !taken && !g.TaskBlocks[viewer.ID][card.ID], Expired: g.Expired[card.ID], HintAvailable: configuredHint != "", Hint: hint})
 		}
 	}
 	seen := make(map[string]bool)
@@ -324,6 +335,12 @@ func (g *room) advance(now time.Time) bool {
 		return true
 	}
 	locationChanged := g.advanceLiveWindow(now)
+	for id, end := range g.StayUntil {
+		if !end.After(now) {
+			delete(g.StayUntil, id)
+			locationChanged = true
+		}
+	}
 	positionsChanged := g.purgeExpiredPositions(now)
 	return g.advanceTasksAndZones(now) || locationChanged || positionsChanged
 }
@@ -386,7 +403,6 @@ func (g *room) control(action string, now time.Time) error {
 		}
 		g.Ready = nil
 		g.beginClock(now, time.Duration(g.DurationMinutes)*time.Minute)
-		g.advanceLiveWindow(now)
 	case "pause":
 		if g.Status != active {
 			return wrongPhase()
@@ -408,6 +424,9 @@ func (g *room) control(action string, now time.Time) error {
 		g.stopClock()
 	default:
 		return invalid("未知比赛操作。")
+	}
+	if action != "end" {
+		g.advanceLiveWindow(now)
 	}
 	return nil
 }
@@ -468,7 +487,11 @@ func (g *room) submit(playerID, taskID, id string) error {
 			return failure(409, "already_submitted", "这张卡已有待审核或已通过的提交。")
 		}
 	}
-	g.Submissions = append(g.Submissions, submission{ID: id, TaskID: taskID, PlayerID: playerID, Status: pending})
+	entry := submission{ID: id, TaskID: taskID, PlayerID: playerID, Status: pending}
+	if g.teamOnce(taskID) {
+		entry.Team = g.findPlayer(playerID).Role
+	}
+	g.Submissions = append(g.Submissions, entry)
 	return nil
 }
 

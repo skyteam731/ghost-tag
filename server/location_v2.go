@@ -164,13 +164,16 @@ func (g *room) nextDeadline() *time.Time {
 			date = candidate
 		}
 	}
+	for _, end := range g.StayUntil {
+		choose(&end)
+	}
 	for _, pos := range g.Positions {
 		expires := g.positionExpiry(pos)
 		choose(&expires)
 	}
 	if configurable(g) {
 		if s := g.LocationSharing; (g.Status == active || g.Status == paused) &&
-			s.Enabled && s.PublicationMode == "automatic" && s.StartsAt != nil {
+			s.Enabled && (s.PublicationMode == "automatic" || s.PublicationMode == "rounds") && s.StartsAt != nil {
 			if g.LiveWindowSince == nil {
 				// Once the end has been processed, no scheduled boundary remains.
 				if !g.LiveWindowFinished {
@@ -231,8 +234,14 @@ func setLocationSharing(_ *http.Request, _ pgx.Tx, g *room, _ player, now time.T
 	}
 	switch in.PublicationMode {
 	case "", "manual", "automatic":
+	case "rounds":
+		switch in.IntervalMinutes {
+		case 5, 10, 20, 30:
+		default:
+			return invalid("分轮共享可选 5、10、20 或 30 分钟。")
+		}
 	default:
-		return invalid("请选择手动或自动公开。")
+		return invalid("请选择手动、自动或分轮公开。")
 	}
 	if g.LocationSharing.PublicationMode != "" && in.PublicationMode == "" {
 		return invalid("请使用新版主持台调整实时共享设置。")
@@ -279,13 +288,20 @@ func setLocationSharing(_ *http.Request, _ pgx.Tx, g *room, _ player, now time.T
 		g.Positions = nil
 	}
 	previousIDs := g.LocationSharing.ParticipantIDs
+	old := g.LocationSharing
+	if in.Enabled && old.Enabled && in.PublicationMode == "rounds" && old.PublicationMode == "rounds" && old.IntervalMinutes == in.IntervalMinutes {
+		in.StartsAt, in.EndsAt = old.StartsAt, old.EndsAt
+	}
 	g.LocationSharing = in
 	for _, p := range g.Players {
 		wasEligible := previousIDs == nil || slices.Contains(*previousIDs, p.ID)
 		if wasEligible != g.liveEligible(p.ID) {
-			// A player who skipped this window stays opted out across list edits.
+			// An explicit opt-out must survive removal and re-addition in this window.
 			if g.LiveParticipation[p.ID] {
 				delete(g.LiveParticipation, p.ID)
+			}
+			if !wasEligible && g.LiveWindowSince != nil && g.liveWindowOpen(now) {
+				g.beginExemption(p.ID)
 			}
 			if g.Positions[p.ID].Mode == "live" {
 				delete(g.Positions, p.ID)
@@ -464,6 +480,9 @@ func savePosition(_ *http.Request, _ pgx.Tx, g *room, viewer player, now time.Ti
 		}
 		stamp = *in.SampledAt
 	}
+	if g.SkipWindow[viewer.ID] && in.Mode != "penalty" {
+		return nil
+	}
 	switch in.Mode {
 	case "live", "background":
 		if in.SampledAt == nil {
@@ -594,6 +613,8 @@ func (g *room) liveWindowOpen(now time.Time) bool {
 		return false
 	}
 	switch s.PublicationMode {
+	case "rounds":
+		return g.Status == active && s.StartsAt != nil && s.EndsAt != nil && !now.Before(*s.StartsAt) && now.Before(*s.EndsAt)
 	case "manual":
 		return s.PublicActive
 	case "automatic":
@@ -604,20 +625,57 @@ func (g *room) liveWindowOpen(now time.Time) bool {
 	}
 }
 
+// Keep the cadence anchored to the first round, even after a late wake-up.
+// Never replay missed windows or charge a card for a round nobody saw.
+func (g *room) advanceRounds(now time.Time) bool {
+	s := &g.LocationSharing
+	if s.PublicationMode != "rounds" || !s.Enabled {
+		return false
+	}
+	if g.Status != active {
+		changed := s.StartsAt != nil || s.EndsAt != nil
+		s.StartsAt, s.EndsAt = nil, nil
+		return changed
+	}
+	interval := time.Duration(max(5, s.IntervalMinutes)) * time.Minute
+	start := now.Add(interval)
+	if s.StartsAt != nil && s.EndsAt != nil {
+		if now.Before(*s.EndsAt) {
+			return false
+		}
+		start = s.StartsAt.Add((now.Sub(*s.EndsAt)/interval + 1) * interval)
+		g.LiveWindowSince = nil
+		g.LiveParticipation = nil
+		g.SkipWindow = nil
+	}
+	end := start.Add(time.Minute)
+	s.StartsAt, s.EndsAt = &start, &end
+	return true
+}
+
 func (g *room) advanceLiveWindow(now time.Time) bool {
+	rolled := g.advanceRounds(now)
 	finished := g.LocationSharing.EndsAt != nil && !now.Before(*g.LocationSharing.EndsAt)
-	changed := finished != g.LiveWindowFinished
+	changed := rolled || finished != g.LiveWindowFinished
 	g.LiveWindowFinished = finished
 	if g.liveWindowOpen(now) {
 		if g.LiveWindowSince != nil {
 			return changed
 		}
 		g.LiveWindowSince = &now
+		for id := range g.SkipNext {
+			p := g.findPlayer(id)
+			if p == nil || !p.Active || !g.liveEligible(id) {
+				continue
+			}
+			g.beginExemption(id)
+		}
 		return true
 	}
 	if g.LiveWindowSince == nil {
 		return changed
 	}
+	g.SkipWindow = nil
 	g.LiveWindowSince = nil
 	g.LiveParticipation = nil
 	for id, p := range g.Positions {
@@ -628,8 +686,22 @@ func (g *room) advanceLiveWindow(now time.Time) bool {
 	return true
 }
 
+func (g *room) beginExemption(id string) {
+	// A card played during this round is reserved for the next one.
+	stamp, ok := g.SkipNext[id]
+	if !ok || stamp.After(*g.LiveWindowSince) {
+		return
+	}
+	if g.SkipWindow == nil {
+		g.SkipWindow = map[string]bool{}
+	}
+	g.SkipWindow[id] = true
+	delete(g.SkipNext, id)
+	delete(g.Positions, id)
+}
+
 func (g *room) liveJoined(id string, now time.Time) bool {
-	if !g.liveWindowOpen(now) || !g.liveEligible(id) {
+	if g.SkipWindow[id] || !g.liveWindowOpen(now) || !g.liveEligible(id) {
 		return false
 	}
 	if joined, decided := g.LiveParticipation[id]; decided {
@@ -677,6 +749,9 @@ func (g *room) setLiveConsent(viewer player, now time.Time, in locationConsent) 
 			}
 			return wrongPhase()
 		}
+		if in.Enabled && g.SkipWindow[id] {
+			return invalid("本轮已免共享。")
+		}
 		if in.Enabled && !g.liveEligible(id) {
 			return failure(403, "location_not_selected", "主持人没有将你加入本次共享名单。")
 		}
@@ -701,6 +776,9 @@ func (g *room) setLiveConsent(viewer player, now time.Time, in locationConsent) 
 }
 
 func (g *room) clearLocationData() {
+	g.SkipWindow = nil
+	g.SkipNext = nil
+	g.StayUntil = nil
 	g.Positions = nil
 	g.ZoneSamples = nil
 	g.LocationConsent = nil
@@ -757,7 +835,7 @@ func (g *room) populateLocation(state *snapshot, viewer player, now time.Time) {
 	state.PublicLocationConsent = g.PublicLocationConsent[viewer.ID]
 	state.PenaltyLocationConsent = g.PenaltyLocationConsent[viewer.ID]
 	for _, pos := range g.Positions {
-		if disabled || !now.Before(g.positionExpiry(pos)) {
+		if disabled || g.SkipWindow[pos.PlayerID] || !now.Before(g.positionExpiry(pos)) {
 			continue
 		}
 		member := g.findPlayer(pos.PlayerID)
@@ -776,6 +854,7 @@ func (g *room) populateLocation(state *snapshot, viewer player, now time.Time) {
 			legacyAudience := g.LocationSharing.PublicationMode == "" && (pos.PlayerID == gm ||
 				(member != nil && member.Active && member.Role != unassigned && member.Role == viewer.Role))
 			publicAudience := g.LocationSharing.ParticipantIDs == nil && viewer.Active && state.LocationSharing.PublicActive &&
+				(g.LiveWindowSince == nil || !pos.UpdatedAt.Before(*g.LiveWindowSince)) &&
 				(pos.PlayerID == gm || (member != nil && member.Active && g.PublicLocationConsent[pos.PlayerID]))
 			if viewer.Role == gm || viewer.ID == pos.PlayerID || legacyAudience || publicAudience {
 				state.Positions = append(state.Positions, pos)

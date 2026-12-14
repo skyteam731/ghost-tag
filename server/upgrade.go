@@ -35,6 +35,7 @@ type reviewRecord struct {
 }
 
 type taskConfig struct {
+	TeamOnce         *bool      `json:"teamOnce,omitempty"`
 	ID               string     `json:"id,omitempty"`
 	Title            string     `json:"title,omitempty"`
 	Prompt           string     `json:"prompt,omitempty"`
@@ -79,6 +80,7 @@ func (a *api) upgradeRoutes(m *http.ServeMux) {
 	m.HandleFunc("POST "+v+"/tasks/{id}/hint", post(a, "player", useTaskHint))
 	m.HandleFunc("POST "+v+"/tasks/publish-batch", post(a, gm, a.publishTaskBatch))
 	m.HandleFunc("POST "+v+"/cards", post(a, gm, configureCard))
+	m.HandleFunc("POST "+v+"/cards/{id}/activate", post(a, "player", activateCard))
 	m.HandleFunc("POST "+v+"/cards/{id}/purchase", post(a, "player", buyCard))
 	m.HandleFunc("POST "+v+"/players/{id}", post(a, gm, updatePlayer))
 	m.HandleFunc("POST "+v+"/players/batch", post(a, gm, updatePlayerBatch))
@@ -118,6 +120,19 @@ func (a *api) configureTask(_ *http.Request, _ pgx.Tx, g *room, _ player, now ti
 		return failure(409, "task_expired", "已结束的任务不能重开，请新建一张。")
 	}
 	base, _ := g.effectiveTask(input.ID, a.cards)
+	if input.TeamOnce == nil {
+		input.TeamOnce = g.TaskConfigs[input.ID].TeamOnce
+	}
+	if input.TeamOnce != nil && *input.TeamOnce != g.teamOnce(input.ID) {
+		for _, s := range g.Submissions {
+			if s.TaskID == input.ID && (s.Status == pending || s.Status == approved) {
+				return invalid("已有审核中或已通过的答案，不能更改每队限次规则。")
+			}
+		}
+	}
+	if input.TeamOnce != nil && *input.TeamOnce && input.Penalty != nil {
+		return invalid("每队限次任务不能同时启用个人区域处罚。")
+	}
 	if input.Title == "" {
 		input.Title = base.Title
 	}
@@ -231,7 +246,30 @@ func (g *room) effectiveTask(id string, catalog map[string]task) (task, bool) {
 	return card, ok
 }
 
-func (g *room) eligible(playerID, taskID string) bool { return !g.TaskBlocks[playerID][taskID] }
+func (g *room) teamOnce(id string) bool {
+	v := g.TaskConfigs[id].TeamOnce
+	return v != nil && *v
+}
+
+func (g *room) teamTaken(id, taskID string) bool {
+	if !g.teamOnce(taskID) {
+		return false
+	}
+	p := g.findPlayer(id)
+	if p == nil {
+		return false
+	}
+	for _, s := range g.Submissions {
+		if s.TaskID == taskID && s.PlayerID != id && (s.Status == pending || s.Status == approved) && s.Team == p.Role {
+			return true
+		}
+	}
+	return false
+}
+
+func (g *room) eligible(playerID, taskID string) bool {
+	return !g.TaskBlocks[playerID][taskID] && !g.teamTaken(playerID, taskID)
+}
 
 func configureCard(_ *http.Request, _ pgx.Tx, g *room, _ player, _ time.Time, card marketplaceCard) error {
 	if !configurable(g) {
@@ -267,8 +305,23 @@ func configureCard(_ *http.Request, _ pgx.Tx, g *room, _ player, _ time.Time, ca
 	if card.Effect == nil {
 		card.Effect = g.Shop[card.ID].Effect
 	}
-	if card.Effect != nil && *card.Effect != "" && *card.Effect != taskHintEffect {
+	if card.Effect != nil && *card.Effect != "" && *card.Effect != taskHintEffect && cityEffect(card) == "" {
 		return invalid("未知卡片效果。")
+	}
+	if cityEffect(card) != cityEffect(g.Shop[card.ID]) {
+		for _, p := range g.Players {
+			if g.Inventory[p.ID][card.ID] > 0 || g.UsedInventory[p.ID][card.ID] > 0 {
+				return invalid("已有玩家持有或使用过这张卡，请新建卡片来改变效果。")
+			}
+		}
+		for _, r := range g.Reviews {
+			if r.Kind == "purchase" && r.CardID == card.ID && r.Status == pending {
+				return invalid("请先处理这张卡的候补申请。")
+			}
+		}
+	}
+	if cityEffect(card) == "bonus3" && card.Status != "blocked" {
+		return invalid("积分补给只能作为奖励发放，请设为不可购买。")
 	}
 	if g.Shop == nil {
 		g.Shop = make(map[string]marketplaceCard)
@@ -306,6 +359,8 @@ func (g *room) changeScore(id, playerID string, delta int, reason string) {
 }
 
 type playerChange struct {
+	PlayEffect           string  `json:"playEffect,omitempty"`
+	TargetID             string  `json:"targetId,omitempty"`
 	Nickname             *string `json:"nickname,omitempty"`
 	Role                 string  `json:"role,omitempty"`
 	Delta                *int    `json:"delta,omitempty"`
@@ -321,7 +376,10 @@ type playerChange struct {
 	ExpectedCardQuantity *int    `json:"expectedCardQuantity,omitempty"`
 }
 
-func updatePlayer(r *http.Request, _ pgx.Tx, g *room, _ player, _ time.Time, in playerChange) error {
+func updatePlayer(r *http.Request, _ pgx.Tx, g *room, _ player, now time.Time, in playerChange) error {
+	if in.CardOperation == "activate" {
+		return g.playCityCard(r.PathValue("id"), in, now)
+	}
 	return g.changePlayer(r.PathValue("id"), in)
 }
 
@@ -432,7 +490,7 @@ func (g *room) purchase(record reviewRecord) error {
 	if !ok {
 		return missing()
 	}
-	if card.Status == "blocked" {
+	if card.Status == "blocked" || cityEffect(card) == "bonus3" {
 		return failure(409, "card_blocked", "这张卡片暂不可购买。")
 	}
 	for _, existing := range g.Reviews {
