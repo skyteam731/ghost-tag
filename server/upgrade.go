@@ -35,20 +35,22 @@ type reviewRecord struct {
 }
 
 type taskConfig struct {
-	TeamOnce         *bool      `json:"teamOnce,omitempty"`
-	ID               string     `json:"id,omitempty"`
-	Title            string     `json:"title,omitempty"`
-	Prompt           string     `json:"prompt,omitempty"`
-	Category         string     `json:"category,omitempty"`
-	Tags             []string   `json:"tags,omitempty"`
-	Points           *int       `json:"points,omitempty"`
-	RewardCardID     string     `json:"rewardCardId,omitempty"`
-	EndsAt           *time.Time `json:"endsAt,omitempty"`
-	DurationMinutes  int        `json:"durationMinutes,omitempty"`
-	Penalty          *zoneRule  `json:"penalty,omitempty"`
-	Published        *bool      `json:"published,omitempty"`
-	EstimatedMinutes *int       `json:"estimatedMinutes,omitempty"`
-	Hint             *string    `json:"hint,omitempty"`
+	ExpectedPlanVersion string     `json:"expectedPlanVersion,omitempty"`
+	ReleaseMinute       *int       `json:"releaseMinute,omitempty"`
+	TeamOnce            *bool      `json:"teamOnce,omitempty"`
+	ID                  string     `json:"id,omitempty"`
+	Title               string     `json:"title,omitempty"`
+	Prompt              string     `json:"prompt,omitempty"`
+	Category            string     `json:"category,omitempty"`
+	Tags                []string   `json:"tags,omitempty"`
+	Points              *int       `json:"points,omitempty"`
+	RewardCardID        string     `json:"rewardCardId,omitempty"`
+	EndsAt              *time.Time `json:"endsAt,omitempty"`
+	DurationMinutes     int        `json:"durationMinutes,omitempty"`
+	Penalty             *zoneRule  `json:"penalty,omitempty"`
+	Published           *bool      `json:"published,omitempty"`
+	EstimatedMinutes    *int       `json:"estimatedMinutes,omitempty"`
+	Hint                *string    `json:"hint,omitempty"`
 }
 
 type playerSettingsView struct {
@@ -75,10 +77,12 @@ type todoItem struct {
 
 func (a *api) upgradeRoutes(m *http.ServeMux) {
 	const v = "/api/v1/rooms/{code}/v2"
+	m.HandleFunc("POST "+v+"/match", post(a, gm, editPausedMatch))
 	m.HandleFunc("POST "+v+"/ready", post(a, "player", setReady))
 	m.HandleFunc("POST "+v+"/tasks", post(a, gm, a.configureTask))
 	m.HandleFunc("POST "+v+"/tasks/{id}/hint", post(a, "player", useTaskHint))
 	m.HandleFunc("POST "+v+"/tasks/publish-batch", post(a, gm, a.publishTaskBatch))
+	m.HandleFunc("POST "+v+"/plan", post(a, gm, a.editPlan))
 	m.HandleFunc("POST "+v+"/cards", post(a, gm, configureCard))
 	m.HandleFunc("POST "+v+"/cards/{id}/activate", post(a, "player", activateCard))
 	m.HandleFunc("POST "+v+"/cards/{id}/purchase", post(a, "player", buyCard))
@@ -87,6 +91,8 @@ func (a *api) upgradeRoutes(m *http.ServeMux) {
 	m.HandleFunc("POST "+v+"/reviews", post(a, "player", a.saveReview))
 	m.HandleFunc("POST "+v+"/reviews/{id}/decision", post(a, gm, a.decideReview))
 	m.HandleFunc("GET "+v+"/reviews/{id}/photo", a.photo)
+	m.HandleFunc("GET "+v+"/location/history", a.locationHistory)
+	m.HandleFunc("POST "+v+"/location/end", post(a, gm, endLocationWindow))
 	m.HandleFunc("POST "+v+"/location/settings", post(a, gm, setLocationSharing))
 	m.HandleFunc("POST "+v+"/location/consent", post(a, "either", setLocationConsent))
 	m.HandleFunc("POST "+v+"/location", a.receiveLocation)
@@ -104,6 +110,10 @@ func (a *api) configureTask(_ *http.Request, _ pgx.Tx, g *room, _ player, now ti
 	if !configurable(g) {
 		return wrongPhase()
 	}
+	if input.ExpectedPlanVersion != "" && input.ExpectedPlanVersion != g.planVersion() {
+		return failure(409, "plan_changed", "比赛计划已变，请重新打开并确认最新安排。")
+	}
+	input.ExpectedPlanVersion = ""
 	if input.ID == "" {
 		if len(g.TaskConfigs) >= 150 {
 			return invalid("自定义任务数量已到上限。")
@@ -204,6 +214,16 @@ func (a *api) configureTask(_ *http.Request, _ pgx.Tx, g *room, _ player, now ti
 	if input.Published != nil {
 		publish = *input.Published
 	}
+	previousMinute := g.taskMinute(input.ID)
+	if input.ReleaseMinute != nil {
+		return invalid("请通过比赛计划安排放题时刻。")
+	}
+	if previousMinute > 0 && !publish && !g.Published[input.ID] {
+		if input.EndsAt != nil {
+			return invalid("分批放题可选不限时或限时，不能同时指定日历截止时间。")
+		}
+		input.ReleaseMinute = &previousMinute
+	}
 	if input.EndsAt != nil && (!input.EndsAt.After(now) || input.EndsAt.After(now.Add(7*24*time.Hour))) {
 		return invalid("截止时间须在未来七天内。")
 	}
@@ -215,8 +235,8 @@ func (a *api) configureTask(_ *http.Request, _ pgx.Tx, g *room, _ player, now ti
 			return err
 		}
 	}
-	if publish && input.DurationMinutes > 0 {
-		deadline := now.Add(time.Duration(input.DurationMinutes) * time.Minute)
+	if publish && g.Status != waiting && input.DurationMinutes > 0 {
+		deadline := g.gameNow(now).Add(time.Duration(input.DurationMinutes) * time.Minute)
 		if previous := g.TaskConfigs[input.ID]; g.Published[input.ID] && previous.DurationMinutes == input.DurationMinutes && previous.EndsAt != nil {
 			deadline = *previous.EndsAt
 		}
@@ -228,6 +248,9 @@ func (a *api) configureTask(_ *http.Request, _ pgx.Tx, g *room, _ player, now ti
 	g.Expanded = true
 	g.TaskConfigs[input.ID] = input
 	g.Published[input.ID] = publish
+	if publish {
+		g.clearEmptyWave(previousMinute)
+	}
 	return nil
 }
 
@@ -251,6 +274,14 @@ func (g *room) teamOnce(id string) bool {
 	return v != nil && *v
 }
 
+func (s submission) reservesTask() bool {
+	return s.Status == pending || s.Status == approved
+}
+
+func (s submission) reservesTeamSlot(p player) bool {
+	return s.PlayerID != p.ID && s.Team == p.Role && s.reservesTask()
+}
+
 func (g *room) teamTaken(id, taskID string) bool {
 	if !g.teamOnce(taskID) {
 		return false
@@ -260,7 +291,7 @@ func (g *room) teamTaken(id, taskID string) bool {
 		return false
 	}
 	for _, s := range g.Submissions {
-		if s.TaskID == taskID && s.PlayerID != id && (s.Status == pending || s.Status == approved) && s.Team == p.Role {
+		if s.TaskID == taskID && s.reservesTeamSlot(*p) {
 			return true
 		}
 	}
@@ -308,15 +339,15 @@ func configureCard(_ *http.Request, _ pgx.Tx, g *room, _ player, _ time.Time, ca
 	if card.Effect != nil && *card.Effect != "" && *card.Effect != taskHintEffect && cityEffect(card) == "" {
 		return invalid("未知卡片效果。")
 	}
-	if cityEffect(card) != cityEffect(g.Shop[card.ID]) {
+	if card.effectName() != g.Shop[card.ID].effectName() {
 		for _, p := range g.Players {
 			if g.Inventory[p.ID][card.ID] > 0 || g.UsedInventory[p.ID][card.ID] > 0 {
 				return invalid("已有玩家持有或使用过这张卡，请新建卡片来改变效果。")
 			}
 		}
 		for _, r := range g.Reviews {
-			if r.Kind == "purchase" && r.CardID == card.ID && r.Status == pending {
-				return invalid("请先处理这张卡的候补申请。")
+			if (r.Kind == "purchase" || r.Kind == "redeem") && r.CardID == card.ID && r.Status == pending {
+				return invalid("请先处理这张卡的候补或用卡申请。")
 			}
 		}
 	}
@@ -448,6 +479,7 @@ func (g *room) changePlayer(playerID string, in playerChange) error {
 		delete(g.PublicLocationConsent, member.ID)
 		delete(g.LiveAutoConsent, member.ID)
 		delete(g.LiveParticipation, member.ID)
+		g.forgetCurrentPoint(member.ID)
 	}
 	if in.Claim != nil {
 		if g.Claims[member.ID] == nil {
@@ -513,7 +545,7 @@ func (g *room) purchase(record reviewRecord) error {
 	return nil
 }
 
-func (g *room) populateUpgrade(state *snapshot, viewer player, now time.Time, evidence map[string]evidenceSummary) {
+func (g *room) populateUpgrade(state *snapshot, viewer player, now time.Time, evidence map[string]evidenceSummary, submitted map[string]bool) {
 	for _, card := range g.Shop {
 		state.Cards = append(state.Cards, card)
 	}
@@ -581,7 +613,7 @@ func (g *room) populateUpgrade(state *snapshot, viewer player, now time.Time, ev
 	}
 	for _, r := range state.Reviews {
 		if (viewer.Role == gm && r.Status == pending) || (viewer.Role != gm && (r.Status == rejected || r.Status == "draft") &&
-			(r.Kind == "task" || r.Kind == "purchase" || r.Kind == "capture")) {
+			(r.Kind == "task" || r.Kind == "purchase" || r.Kind == "capture" || r.Kind == "redeem")) {
 			if viewer.Role != gm && r.Kind == "task" && slices.ContainsFunc(state.Tasks, func(t taskView) bool { return t.ID == r.TaskID && (t.Expired || !t.Eligible) }) {
 				continue
 			}
@@ -608,23 +640,18 @@ func (g *room) populateUpgrade(state *snapshot, viewer player, now time.Time, ev
 	}
 	if g.Status == active && viewer.Role != gm {
 		for _, t := range state.Tasks {
-			if t.Published && !t.Expired && t.Eligible && t.Claimed {
-				complete := slices.ContainsFunc(g.Submissions, func(r submission) bool {
-					return r.PlayerID == viewer.ID && r.TaskID == t.ID && (r.Status == pending || r.Status == approved)
-				})
-				if !complete {
-					priority := 60
-					if t.EndsAt != nil && t.EndsAt.Sub(now) <= 5*time.Minute {
-						priority = 100
-					}
-					add("task", t.ID, t.Title, "查看任务说明和提交入口。", priority)
+			if t.Published && !t.Expired && t.Eligible && t.Claimed && !submitted[t.ID] {
+				priority := 60
+				if t.EndsAt != nil && t.EndsAt.Sub(now) <= 5*time.Minute {
+					priority = 100
 				}
+				add("task", t.ID, t.Title, "查看任务说明和提交入口。", priority)
 			}
 		}
 	}
 	_, alreadyResponded := g.LiveParticipation[viewer.ID]
 	if state.LocationSharing.PublicActive && viewer.Active && viewer.Role != gm && state.LiveLocationEligible &&
-		!state.LiveLocationJoined && !alreadyResponded {
+		!state.LiveLocationJoined && !alreadyResponded && !g.SkipWindow[viewer.ID] {
 		add("location", "sharing", "主持人邀请你加入位置共享", "打开位置共享查看可见范围并选择是否加入。", 90)
 	}
 	slices.SortStableFunc(state.Todos, func(a, b todoItem) int { return b.Priority - a.Priority })

@@ -213,8 +213,8 @@ type announcementInput struct {
 
 func announceWithAttachments(r *http.Request, tx pgx.Tx, g *room, _ player, now time.Time, in announcementInput) error {
 	message, ok := bounded(in.Message, 1, 500)
-	if !ok || len(in.Attachments) > 8 || len(g.Announcements) >= 150 {
-		return invalid("公告需为 1 至 500 字，最多支持 8 个附件。")
+	if !ok || len(in.Attachments) > 8 || g.announcementSlots() >= 150 {
+		return invalid("公告需为 1 至 500 字，最多 8 个附件，每局公告和待发提醒共 150 条。")
 	}
 	var packet bool
 	var mediaIDs []string

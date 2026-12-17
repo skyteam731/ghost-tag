@@ -8,6 +8,10 @@ private enum PlayerTab: Hashable {
     case game, tasks, cards, reviews, location
 }
 
+private func playerCountdown(_ seconds: Int) -> String {
+    "\(seconds / 60) 分 \(seconds % 60) 秒"
+}
+
 private enum PlayerTaskFilter: String, CaseIterable, Identifiable {
     case all = "全部"
     case available = "可领取"
@@ -18,10 +22,11 @@ private enum PlayerTaskFilter: String, CaseIterable, Identifiable {
     var id: Self { self }
 }
 
-private enum PlayerTaskState: String {
+enum PlayerTaskState: String {
     case available = "可领取"
     case claimed = "已领取"
     case draft = "有房间草稿"
+    case localDraft = "有本机草稿"
     case returned = "已退回"
     case reviewing = "待审核"
     case approved = "已通过"
@@ -30,20 +35,79 @@ private enum PlayerTaskState: String {
     case ended = "比赛已结束"
     case unavailable = "当前不可领取"
 
-    func matches(_ filter: PlayerTaskFilter, dueSoon: Bool) -> Bool {
+    fileprivate func matches(_ filter: PlayerTaskFilter, dueSoon: Bool) -> Bool {
         switch filter {
         case .all: true
         case .available: self == .available
-        case .claimed: [.claimed, .draft, .returned].contains(self)
+        case .claimed: [.claimed, .draft, .localDraft, .returned].contains(self)
         case .reviewing: self == .reviewing
-        case .due: dueSoon && [.available, .claimed, .draft, .returned].contains(self)
+        case .due: dueSoon && [.available, .claimed, .draft, .localDraft, .returned].contains(self)
         case .finished: [.approved, .expired, .closed, .ended].contains(self)
         }
     }
 }
 
+struct PlayerTaskRecommendation {
+    let task: GameTask
+    let state: PlayerTaskState
+    private let timeUntilDeadline: TimeInterval
+
+    var reason: String {
+        switch state {
+        case .localDraft: "继续本机草稿"
+        case .draft: "继续房间草稿"
+        case .returned: "根据审核意见继续修改"
+        case .claimed: "已领取，可以继续完成"
+        default: task.estimatedMinutes.flatMap { $0 > 0 ? "预计 \($0) 分钟，符合当前剩余时间" : nil }
+            ?? "可以领取，暂无预计用时"
+        }
+    }
+
+    static func pick(in room: RoomSnapshot, localDraftIDs: Set<String>, now: Date, receivedAt: Date) -> Self? {
+        guard room.status == .active, room.viewer.active,
+              room.viewer.role == .human || room.viewer.role == .ghost else { return nil }
+        let elapsed = room.playerClockElapsed(at: now, receivedAt: receivedAt)
+        let serverDate = RoomSnapshot.date(room.serverNow)?.addingTimeInterval(elapsed)
+        let matchSeconds = room.deadline.flatMap(RoomSnapshot.date)
+            .flatMap { end in serverDate.map { end.timeIntervalSince($0) } }
+            ?? Double(room.remainingSeconds) - elapsed
+        return room.tasks.compactMap { task -> Self? in
+            guard task.published, task.eligible != false, task.teamTaken != true, task.expired != true else { return nil }
+            let state = room.playerTaskState(task, hasLocalDraft: localDraftIDs.contains(task.id))
+            guard [.localDraft, .draft, .returned, .claimed, .available].contains(state) else { return nil }
+            let deadline = task.endsAt.flatMap(RoomSnapshot.date)
+            let taskSeconds = deadline.flatMap { end in serverDate.map { end.timeIntervalSince($0) } } ?? .infinity
+            let remaining = min(matchSeconds, taskSeconds)
+            guard remaining > 0, task.estimatedMinutes.map({ $0 <= 0 || Double($0) * 60 <= remaining }) != false else { return nil }
+            return Self(task: task, state: state, timeUntilDeadline: taskSeconds)
+        }.min { $0.rank < $1.rank }
+    }
+
+    private var rank: (Int, Int, Int, TimeInterval, Int, String) {
+        let hasWork = [.localDraft, .draft, .returned].contains(state)
+        let estimate = task.estimatedMinutes.flatMap { $0 > 0 ? $0 : nil }
+        return (hasWork ? 0 : 1, task.claimed ? 0 : 1, estimate == nil ? 1 : 0,
+                timeUntilDeadline, estimate ?? .max, task.id)
+    }
+}
+
+enum PlayerRedemptionAction: String {
+    case draft, submit, delete
+}
+
+struct PlayerPlanSlot: Identifiable {
+    let minute: Int
+    let events: [PlanEvent]
+    let startsAt: Date?
+    let secondsAtSnapshot: TimeInterval
+
+    var id: Int { minute }
+    var heading: String { minute == 0 ? "开赛时" : "比赛第 \(minute) 分钟" }
+}
+
 private extension GameSession {
     var canReachRoom: Bool { syncState == "实时连接" || syncState == "自动同步" }
+    var isPlayerStayActive: Bool { (room?.playerStaySeconds(elapsed: Date.now.timeIntervalSince(receivedAt)) ?? 0) > 0 }
 
     func setPlayerReady(_ ready: Bool) async {
         guard canReachRoom, !busy, let room, room.status == .waiting, room.viewer.active,
@@ -53,17 +117,134 @@ private extension GameSession {
 
     func claimPlayerTask(_ taskID: String) async {
         guard canReachRoom, !busy, let room, room.status == .active, room.viewer.active,
-              !room.isStayActive,
+              !isPlayerStayActive,
               let task = room.tasks.first(where: { $0.id == taskID }), task.published,
               task.eligible != false, task.expired != true, !task.claimed else { return }
         await action("/tasks/\(taskID)/claim", success: "已领取任务。")
     }
 }
 
-private extension RoomSnapshot {
-    var isStayActive: Bool {
-        guard let until = stayUntil.flatMap(Self.date), let now = Self.date(serverNow) else { return false }
-        return until > now
+extension RoomSnapshot {
+    var playerPauseReference: Date? {
+        guard status == .paused else { return nil }
+        return pausedAt.flatMap(Self.date) ?? Self.date(serverNow)
+    }
+
+    func playerClockElapsed(at date: Date, receivedAt: Date) -> TimeInterval {
+        status == .active ? max(0, date.timeIntervalSince(receivedAt)) : 0
+    }
+
+    var playerPlanSlots: [PlayerPlanSlot] {
+        guard canConfigure, viewer.active else { return [] }
+        let events: [PlanEvent]
+        if let planEvents {
+            events = planEvents
+        } else if let nextWave, nextWave.minute > 0, nextWave.count > 0 {
+            events = [PlanEvent(kind: "tasks", minute: nextWave.minute, inSeconds: nextWave.inSeconds,
+                                startsAt: nil, title: nil, note: nil, taskCount: nextWave.count, details: nil)]
+        } else {
+            return []
+        }
+        let serverDate = status == .active ? Self.date(serverNow) : nil
+        return Dictionary(grouping: events.filter { $0.minute >= 0 }, by: \.minute).map { minute, events in
+            let startsAt = status == .active ? events.lazy.compactMap { $0.startsAt.flatMap(Self.date) }.first : nil
+            let seconds = startsAt.flatMap { start in serverDate.map { start.timeIntervalSince($0) } }
+                ?? Double(events.map(\.inSeconds).min() ?? 0)
+            return PlayerPlanSlot(minute: minute, events: events, startsAt: startsAt, secondsAtSnapshot: seconds)
+        }.sorted { $0.minute < $1.minute }
+    }
+
+    func playerPlanSeconds(for slot: PlayerPlanSlot, at date: Date, receivedAt: Date) -> Int {
+        max(0, Int(ceil(slot.secondsAtSnapshot - playerClockElapsed(at: date, receivedAt: receivedAt))))
+    }
+
+    func playerStaySeconds(elapsed: TimeInterval) -> Int {
+        guard [.active, .paused].contains(status) else { return 0 }
+        let seconds: TimeInterval
+        if let stayRemainingSeconds {
+            seconds = Double(stayRemainingSeconds)
+        } else if let end = stayUntil.flatMap(Self.date), let now = playerPauseReference ?? Self.date(serverNow) {
+            seconds = end.timeIntervalSince(now)
+        } else {
+            return 0
+        }
+        return max(0, Int(ceil(seconds - (status == .active ? max(0, elapsed) : 0))))
+    }
+
+    func pausedTaskDeadlineSeconds(_ task: GameTask) -> Int? {
+        guard (task.durationMinutes ?? 0) > 0, task.expired != true,
+              let end = task.endsAt.flatMap(Self.date), let pause = playerPauseReference else { return nil }
+        return max(0, Int(ceil(end.timeIntervalSince(pause))))
+    }
+
+    func playerTaskState(_ task: GameTask, hasLocalDraft: Bool) -> PlayerTaskState {
+        let records = myTaskReviews(for: task.id)
+        if records.contains(where: { $0.status == .approved }) { return .approved }
+        if !status.acceptsDrafts {
+            return records.contains(where: { $0.status == .pending }) ? .closed : .ended
+        }
+        if records.contains(where: { $0.status == .pending }) { return .reviewing }
+        if task.expired == true { return .expired }
+        if !task.published || task.eligible == false || task.teamTaken == true || !viewer.active { return .unavailable }
+        if hasLocalDraft { return .localDraft }
+        if records.contains(where: { $0.status == .draft }) { return .draft }
+        if records.contains(where: { $0.status == .rejected }) { return .returned }
+        if task.claimed { return .claimed }
+        return status == .active ? .available : .unavailable
+    }
+
+    func playerHintCards(for task: GameTask, reviews: [RoomReview]) -> [MarketCard] {
+        guard status == .active, viewer.active, viewer.role == .human || viewer.role == .ghost,
+              task.published, task.eligible != false, task.teamTaken != true,
+              task.claimed, task.expired != true, task.hintAvailable == true, task.hint == nil,
+              !reviews.contains(where: { $0.status == .pending || $0.status == .approved }) else { return [] }
+        let available = Set((inventory ?? []).filter { $0.quantity > 0 }.map(\.cardId))
+        return (cards ?? []).filter { $0.effect == "taskHint" && available.contains($0.id) }
+    }
+
+    func editableRedemption(for cardID: String) -> RoomReview? {
+        let records = reviewItems.filter { $0.kind == "redeem" && $0.cardId == cardID && $0.playerId == viewer.id }
+        for status in [ReviewStatus.pending, .draft, .rejected] {
+            if let item = records.first(where: { $0.status == status }) { return item }
+        }
+        return nil
+    }
+
+    func canEditRedemption(for cardID: String) -> Bool {
+        guard manualCardReview == true, viewer.active, [.active, .paused].contains(status),
+              viewer.role == .human || viewer.role == .ghost,
+              let card = cards?.first(where: { $0.id == cardID }), card.effect?.isEmpty != false else { return false }
+        return inventory?.contains { $0.cardId == cardID && $0.quantity > 0 } == true
+    }
+
+    func hasOtherPendingRedemption(for cardID: String, reviewID: String?) -> Bool {
+        reviewItems.contains {
+            $0.kind == "redeem" && $0.cardId == cardID && $0.playerId == viewer.id
+                && $0.status == .pending && $0.id != reviewID
+        }
+    }
+
+    func playerRedemptionRecord(id: String, cardID: String) -> RoomReview? {
+        reviewItems.first { $0.id == id && $0.kind == "redeem" && $0.playerId == viewer.id && $0.cardId == cardID }
+    }
+
+    func playerRedemptionRequest(cardID: String, reviewID: String?, action: PlayerRedemptionAction,
+                                 answer: String = "") -> [String: String]? {
+        let record = reviewID.flatMap { playerRedemptionRecord(id: $0, cardID: cardID) }
+        if reviewID != nil, record == nil { return nil }
+        var request = ["kind": "redeem", "action": action.rawValue, "cardId": cardID]
+        if let reviewID { request["id"] = reviewID }
+        if action == .delete {
+            guard viewer.active, [.active, .paused].contains(status), record?.status == .draft else { return nil }
+            return request
+        }
+        let text = answer.trimmed
+        guard canEditRedemption(for: cardID), record?.isEditable != false, text.unicodeScalars.count <= 1_000 else { return nil }
+        if action == .submit {
+            guard status == .active, !hasOtherPendingRedemption(for: cardID, reviewID: reviewID) else { return nil }
+        }
+        request["answer"] = text
+        return request
     }
 }
 
@@ -72,6 +253,7 @@ struct PlayerRoomView: View {
     let room: RoomSnapshot
     @State private var tab = PlayerTab.game
     @State private var tasksPath: [String] = []
+    @State private var localTaskDraftIDs: Set<String> = []
     @State private var taskSearch = ""
     @State private var taskFilter = PlayerTaskFilter.all
     @State private var reviewPath: [String] = []
@@ -86,6 +268,11 @@ struct PlayerRoomView: View {
     @State private var activationEffect: String?
     @State private var activationTarget: String?
     @State private var targetCard: MarketCard?
+    @State private var redemptionCard: MarketCard?
+    @State private var liveMapRoute: String?
+    @State private var showLocalMap = false
+    @State private var historyOptInWindow: String?
+    @State private var expiredLocationSnapshot: Date?
     @State private var locationError: String?
     @State private var zoneLocationError: String?
     @State private var lastLocationAck: Date?
@@ -166,15 +353,36 @@ struct PlayerRoomView: View {
             Text("将暂停 \(target.nickname) 领取和送审任务 3 分钟。")
         } else { Text("将使用「\(card.title)」。此操作无法撤回。") } }
         .sheet(isPresented: $requestCapture) { CaptureSheet(session: session) }
+        .sheet(item: $redemptionCard) { card in
+            PlayerRedemptionSheet(session: session, cardID: card.id)
+        }
         .sheet(item: $notices) { selection in noticesSheet(selection) }
         .sheet(isPresented: $showAlerts) { RoomAlertSettings() }
         .task(id: locationRun) { await updateLocation() }
         .onAppear {
+            loadLocalTaskDrafts()
             completeRevocationIfConfirmed()
             updateBackgroundMode()
         }
+        .onChange(of: tab) { _ in loadLocalTaskDrafts() }
+        .onChange(of: tasksPath) { _ in loadLocalTaskDrafts() }
+        .onChange(of: room.tasks.map(\.id)) { _ in loadLocalTaskDrafts() }
         .onChange(of: locationRun) { _ in updateBackgroundMode() }
         .onChange(of: room.revision) { _ in completeRevocationIfConfirmed() }
+        .onChange(of: liveMapIdentity) { identity in
+            if liveMapRoute != identity { liveMapRoute = nil }
+        }
+        .onChange(of: room.liveWindowId) { _ in
+            historyOptInWindow = nil
+            lastLocationAck = nil
+            locationError = nil
+        }
+        .task(id: session.receivedAt) { await expireLiveMap() }
+        .task(id: session.canReachRoom) {
+            if session.canReachRoom, isLocationStopPending, !session.busy {
+                await revokeSharedLocation()
+            }
+        }
         .onDisappear {
             manualLocationTask?.cancel()
             sampler.setBackgroundUpdates(false, highAccuracy: false)
@@ -182,14 +390,20 @@ struct PlayerRoomView: View {
     }
 
     private var gameTab: some View {
-        let candidate = room.status == .active && room.viewer.active ? nextTask : nil
-        return NavigationStack {
+        NavigationStack {
             RoomScroll {
                 RoomSummary(room: room, receivedAt: session.receivedAt)
                 if let result = room.result { ResultPanel(result: result) }
                 SessionFeedback(session: session)
-                nextTaskPanel(candidate)
-                todoPanel(excluding: candidate?.task.id)
+                planPanel
+                stayPanel
+                TimelineView(.periodic(from: .now, by: 1)) { tick in
+                    let candidate = PlayerTaskRecommendation.pick(in: room, localDraftIDs: localTaskDraftIDs,
+                                                                  now: tick.date, receivedAt: session.receivedAt)
+                    nextTaskPanel(candidate)
+                    draftTaskPanel(excluding: candidate?.task.id)
+                    todoPanel(excluding: candidate?.task.id)
+                }
                 identity
                 if room.viewer.role == .ghost, [.active, .paused].contains(room.status) {
                     Panel {
@@ -224,7 +438,7 @@ struct PlayerRoomView: View {
     }
 
     @ViewBuilder
-    private func nextTaskPanel(_ candidate: (task: GameTask, state: PlayerTaskState)?) -> some View {
+    private func nextTaskPanel(_ candidate: PlayerTaskRecommendation?) -> some View {
         if room.viewer.active {
             switch room.status {
             case .waiting:
@@ -250,31 +464,30 @@ struct PlayerRoomView: View {
                     }
                     if let candidate {
                         Text(candidate.task.title).font(.headline)
-                        if let minutes = candidate.task.estimatedMinutes {
-                            Text("预计 \(minutes) 分钟").font(.callout).foregroundStyle(.secondary)
-                        }
+                        Text(candidate.reason).font(.callout).foregroundStyle(.secondary)
                         if let cardID = candidate.task.rewardCardId {
-                            Text("奖励 · \(room.cardName(cardID))").font(.callout).foregroundStyle(.secondary)
+                            Label("奖励卡 · \(room.cardName(cardID))", systemImage: "gift").font(.callout)
                         } else if candidate.task.points > 0 {
                             Text("奖励 · \(candidate.task.points) 积分").font(.callout).foregroundStyle(.secondary)
                         }
-                        if candidate.state == .available {
+                        if !candidate.task.claimed && candidate.state == .available {
                             Button("领取任务", systemImage: "plus.circle") {
                                 Task { await session.claimPlayerTask(candidate.task.id) }
                             }.buttonStyle(.borderedProminent).controlSize(.large)
-                                .disabled(session.busy || !session.canReachRoom || room.isStayActive)
-                            if room.isStayActive { Text("滞留中，可先查看任务说明。").font(.callout) }
+                                .disabled(session.busy || !session.canReachRoom || session.isPlayerStayActive)
+                            if session.isPlayerStayActive { Text("滞留中，可先查看任务说明。").font(.callout) }
                             Button("查看任务说明") { openTask(candidate.task.id) }
                                 .buttonStyle(.bordered).controlSize(.large)
                             if !session.canReachRoom {
                                 Text("重新同步房间后即可领取。").font(.callout).foregroundStyle(.secondary)
                             }
                         } else {
-                            Button("继续任务", systemImage: "arrow.right") { openTask(candidate.task.id) }
+                            Button(candidate.state == .localDraft || candidate.state == .draft ? "打开草稿" : "继续任务",
+                                   systemImage: "arrow.right") { openTask(candidate.task.id) }
                                 .buttonStyle(.borderedProminent).controlSize(.large)
                         }
                     } else if pending.isEmpty {
-                        Text(room.tasks.contains(where: \.published) ? "目前没有需要继续的任务。" : "等待主持人发布任务。")
+                        Text(room.tasks.contains(where: \.published) ? "目前没有适合当前剩余时间的推荐任务。" : "等待发布任务。")
                             .foregroundStyle(.secondary)
                         Button("查看任务列表", systemImage: "checklist") { openTask() }
                             .buttonStyle(.bordered).controlSize(.large)
@@ -304,17 +517,70 @@ struct PlayerRoomView: View {
         }
     }
 
-    private var nextTask: (task: GameTask, state: PlayerTaskState)? {
-        guard room.viewer.role == .human || room.viewer.role == .ghost else { return nil }
-        let candidates = room.tasks.compactMap { task -> (task: GameTask, state: PlayerTaskState)? in
-            guard task.published, task.eligible != false, task.expired != true else { return nil }
-            let state = taskState(task)
-            guard [.returned, .draft, .claimed, .available].contains(state) else { return nil }
-            return (task, state)
+    @ViewBuilder
+    private var planPanel: some View {
+        if room.canConfigure, room.viewer.active {
+            Panel {
+                SectionTitle("比赛计划")
+                if let slot = room.playerPlanSlots.first {
+                    PlayerPlanSlotView(room: room, slot: slot, receivedAt: session.receivedAt)
+                } else {
+                    Text("暂无后续安排。").foregroundStyle(.secondary)
+                }
+                NavigationLink {
+                    PlayerPlanView(session: session)
+                } label: {
+                    Label("查看完整计划", systemImage: "calendar")
+                }
+                .buttonStyle(.bordered).controlSize(.large)
+            }
         }
-        let claimed = candidates.filter { $0.task.claimed }
-        let eligible = claimed.isEmpty ? candidates.filter { $0.state == .available } : claimed
-        return eligible.min { ($0.task.estimatedMinutes ?? Int.max) < ($1.task.estimatedMinutes ?? Int.max) }
+    }
+
+    @ViewBuilder
+    private func draftTaskPanel(excluding taskID: String?) -> some View {
+        if room.status == .active || room.status == .paused {
+            let drafts = room.tasks.filter { task in
+                guard task.id != taskID, task.published else { return false }
+                let records = room.myTaskReviews(for: task.id)
+                return !records.contains { $0.status == .approved || $0.status == .pending }
+                    && (localTaskDraftIDs.contains(task.id) || records.contains { $0.status == .draft })
+            }
+            if !drafts.isEmpty {
+                Panel {
+                    SectionTitle("任务草稿")
+                    ForEach(drafts) { task in
+                        Button(task.title, systemImage: "doc.text") { openTask(task.id) }
+                            .frame(minHeight: 44)
+                    }
+                }
+            }
+        }
+    }
+
+    private func loadLocalTaskDrafts() {
+        localTaskDraftIDs = Set(room.tasks.lazy.filter { task in
+            let local = session.draft(for: task.id)
+            return local.editedLocally == true || !local.answer.isEmpty || local.photo != nil || local.removedPhoto == true
+        }.map(\.id))
+    }
+
+    @ViewBuilder
+    private var stayPanel: some View {
+        if room.playerStaySeconds(elapsed: 0) > 0 {
+            TimelineView(.periodic(from: .now, by: 1)) { tick in
+                let seconds = room.playerStaySeconds(elapsed: tick.date.timeIntervalSince(session.receivedAt))
+                if seconds > 0 {
+                    Panel {
+                        SectionTitle("暂缓领取和送审任务")
+                        Text(room.status == .paused ? "暂停中 · 剩余 \(playerCountdown(seconds))"
+                             : "滞留还剩 \(playerCountdown(seconds))")
+                            .monospacedDigit()
+                        Text("可以移动和保存草稿。").font(.callout).foregroundStyle(.secondary)
+                    }
+                }
+            }
+        }
     }
 
     private func openTask(_ id: String? = nil) {
@@ -408,7 +674,8 @@ struct PlayerRoomView: View {
                 ForEach(tasks) { task in
                     NavigationLink(value: task.id) {
                         Panel {
-                            TaskCardText(task: task, reward: task.rewardCardId.map(room.cardName))
+                            TaskCardText(task: task, reward: task.rewardCardId.map(room.cardName),
+                                         pausedDeadlineSeconds: room.pausedTaskDeadlineSeconds(task))
                             HStack {
                                 StatusPill(text: taskState(task).rawValue)
                                 Spacer()
@@ -438,13 +705,15 @@ struct PlayerRoomView: View {
             let fields = [task.title, task.categoryLabel, task.prompt] + (task.tags ?? [])
             let found = query.isEmpty || fields.contains { $0.localizedStandardContains(query) }
             let dueSoon: Bool
-            if let serverNow, let deadline = task.endsAt.flatMap(RoomSnapshot.date) {
+            if let pausedSeconds = room.pausedTaskDeadlineSeconds(task) {
+                dueSoon = pausedSeconds > 0 && pausedSeconds <= 300
+            } else if let serverNow, let deadline = task.endsAt.flatMap(RoomSnapshot.date) {
                 let seconds = deadline.timeIntervalSince(serverNow)
                 dueSoon = seconds > 0 && seconds <= 300
             } else {
                 dueSoon = false
             }
-            return found && taskState(task).matches(taskFilter, dueSoon: dueSoon)
+            return task.published && found && taskState(task).matches(taskFilter, dueSoon: dueSoon)
         }
         if taskFilter == .due {
             return matches.sorted {
@@ -467,22 +736,22 @@ struct PlayerRoomView: View {
                             Spacer()
                             Text("× \(item.quantity)").monospacedDigit()
                         }
-                        if let card = room.cards?.first(where: { $0.id == item.cardId }), let effect = card.effect,
-                           ["skipShare", "bonus3", "stay3"].contains(effect), item.quantity > 0 {
-                            Button("使用 · \(activationName(effect))") {
-                                if effect == "stay3" { targetCard = card }
-                                else { activationCard = card; activationEffect = effect; activationTarget = nil }
+                        if let card = room.cards?.first(where: { $0.id == item.cardId }) {
+                            if let effect = card.effect, ["skipShare", "bonus3", "stay3"].contains(effect), item.quantity > 0 {
+                                Button("使用 · \(activationName(effect))") {
+                                    if effect == "stay3" { targetCard = card }
+                                    else { activationCard = card; activationEffect = effect; activationTarget = nil }
+                                }
+                                .buttonStyle(.bordered).disabled(session.busy || room.status != .active || !room.viewer.active
+                                    || (effect == "skipShare" && (room.skipShareActive == true || room.skipSharePending == true))
+                                    || (effect == "stay3" && opponents.isEmpty))
+                            } else if room.canEditRedemption(for: card.id) {
+                                redemptionButton(card)
                             }
-                            .buttonStyle(.bordered).disabled(session.busy || room.status != .active || !room.viewer.active
-                                || (effect == "skipShare" && (room.skipShareActive == true || room.skipSharePending == true))
-                                || (effect == "stay3" && opponents.isEmpty))
                         }
                     }
                     if room.skipSharePending == true { Text("免共享卡已生效：你下一次入选时将跳过整轮公开共享。") }
                     if room.skipShareActive == true { Text("当前处于免公开共享状态，位置上报已暂停；区域核验授权仍独立生效。") }
-                    if let until = room.stayUntil, let end = RoomSnapshot.date(until), let now = RoomSnapshot.date(room.serverNow), end > now {
-                        Text("暂不能领取或送审任务，约至 \(end.formatted(date: .omitted, time: .shortened))。可继续移动和保存草稿。")
-                    }
                 }
                 SectionTitle("卡片目录 · \(room.viewer.score ?? 0) 积分")
                 if room.cards?.isEmpty != false { Panel { Text("主持人尚未添加卡片。").foregroundStyle(.secondary) } }
@@ -511,6 +780,26 @@ struct PlayerRoomView: View {
                 }
             }.navigationTitle("卡片")
         }
+    }
+
+    private func redemptionButton(_ card: MarketCard) -> some View {
+        let record = room.editableRedemption(for: card.id)
+        let title = switch record?.status {
+        case .pending: "查看用卡审核"
+        case .draft: "编辑用卡草稿"
+        case .rejected: "修改用卡申请"
+        default: "申请使用"
+        }
+        return Button(title, systemImage: record?.status == .pending ? "checkmark.seal" : "paperplane") {
+            if let record, record.status == .pending {
+                reviewPath = [record.id]
+                tab = .reviews
+            } else {
+                redemptionCard = card
+            }
+        }
+        .buttonStyle(.bordered)
+        .disabled(session.busy)
     }
 
     private func cardStatus(_ status: CardAvailability) -> (String, String) {
@@ -561,34 +850,20 @@ struct PlayerRoomView: View {
         NavigationStack {
             RoomScroll {
                 SessionFeedback(session: session)
+                if supportsLiveTracking, let sharing = room.locationSharing, sharing.sharingDisabled != true {
+                    liveStatusCard(sharing)
+                }
                 Panel {
-                    SectionTitle("位置共享设置")
-                    if room.skipShareActive == true {
-                        Text("免公开共享卡生效中：已暂停位置上报。你的区域核验授权保持独立。")
-                            .font(.callout).foregroundStyle(.secondary)
-                    }
-                    if room.locationSharing?.sharingDisabled == true { Text("主持人已关闭本局位置共享。") } else if supportsLiveTracking {
-                        StatusPill(text: room.locationSharing?.publicActive == true ? "全场共享进行中" : "全场共享未开启", symbol: "location")
-                        if let sharing = room.locationSharing, sharing.enabled, sharing.publicationMode == "rounds" {
-                            Text("每 \(sharing.intervalMinutes) 分钟公开 1 分钟")
-                            if let next = (sharing.publicActive == true ? sharing.endsAt : sharing.startsAt).flatMap(RoomSnapshot.date) {
-                                Text((sharing.publicActive == true ? "本轮结束 " : "下轮开始 ") + next.formatted(date: .omitted, time: .standard))
-                            }
-                        }
-                        if room.skipSharePending == true { Text("下一轮入选时免共享。") }
+                    SectionTitle("共享设置")
+                    if room.locationSharing?.sharingDisabled == true {
+                        Text("主持人已关闭本局位置共享。")
+                        Button("仅本机地图", systemImage: "map") { showLocalMap = true }
+                            .buttonStyle(.bordered).controlSize(.large)
+                    } else if supportsLiveTracking {
                         Toggle("自动共享", isOn: consent(scope: "liveAuto"))
                             .disabled(session.busy || !room.canConfigure || isLocationStopPending)
-                        Text("开启后，每 30 秒仅向主持人回传。你如果在全场共享名单内，进入共享时段后自动加入，每 5 秒向本房间的两队玩家和主持人共享位置。")
+                        Text("比赛中每 30 秒仅向主持人发送位置。入选后自动加入，每 5 秒向\(liveAudience)共享。自动加入默认不留存回看。")
                             .font(.callout).foregroundStyle(.secondary)
-                        if room.locationSharing?.publicActive == true && room.skipShareActive != true {
-                            Toggle("加入位置共享", isOn: consent(scope: "liveJoin"))
-                                .disabled(session.busy || !locationPhase || room.liveLocationEligible == false || isLocationStopPending)
-                            if room.liveLocationEligible == false {
-                                Text("主持人未将你加入本次全场共享名单。").font(.callout)
-                            } else if !isLocationStopPending && room.liveAutoConsent == true && room.liveLocationJoined != true {
-                                Text("已跳过本次全场共享，仍每 30 秒向主持人回传。").font(.callout)
-                            }
-                        }
                     } else if room.locationSharing?.enabled == true {
                         if room.locationSharing?.publicationMode != nil {
                             Text("主持人请求全场共享位置。你可以手动发送一次，或开启自动回传给主持人。")
@@ -603,12 +878,15 @@ struct PlayerRoomView: View {
                             .disabled(session.busy || !locationPhase || isLocationStopPending)
                     }
                     if isLocationStopPending {
-                        Text("本机已停止发送共享位置，等待服务器撤回。区域核验授权单独管理。")
+                        Text(isRoundExitPending ? "本机已暂停发送位置，等待服务器确认退出本轮。" : "本机已停止发送共享位置，等待服务器撤回。区域核验授权单独管理。")
                             .font(.callout).foregroundStyle(.secondary)
-                        Button("重试撤回位置") { Task { await revokeSharedLocation() } }
+                        Button(isRoundExitPending ? "重试退出本轮" : "重试撤回位置") { Task { await revokeSharedLocation() } }
                             .disabled(sendingLocationRevocation || session.busy)
+                        if isRoundExitPending {
+                            Button("停止共享并撤回位置", role: .destructive) { stopSharedLocation() }
+                        }
                     } else if hasSharedLocation(in: room) {
-                        Button("停止共享并撤回位置", action: stopSharedLocation)
+                        Button("停止共享并撤回位置", role: .destructive) { stopSharedLocation() }
                     }
                     if let manualMode = manualSharingMode(in: room) {
                         Button("立即发送当前位置", systemImage: "location.circle") {
@@ -634,18 +912,182 @@ struct PlayerRoomView: View {
                             .font(.callout)
                     }
                 }
-                RoomLocationContent(room: room)
-            }.navigationTitle("位置共享")
+                RoomLocationContent(room: room, showMap: !supportsLiveTracking, receivedAt: session.receivedAt)
+            }
+            .navigationTitle("位置共享")
+            .navigationDestination(isPresented: Binding(
+                get: { liveMapRoute != nil }, set: { if !$0 { liveMapRoute = nil } }
+            )) {
+                if let liveMapRoute, liveMapRoute == liveMapIdentity { liveMapPage }
+            }
+            .navigationDestination(isPresented: $showLocalMap) {
+                RoomScroll {
+                    RoomLocationContent(room: room, showPenalties: false, localOnly: true)
+                }
+                .navigationTitle("仅本机地图")
+            }
         }
+    }
+
+    private var liveAudience: String {
+        room.locationSharing?.audienceRule == "reciprocal" ? "本轮参与者和主持人" : "本房间的玩家和主持人"
+    }
+
+    private var liveMapExpiry: Date? { room.liveMapExpiry(receivedAt: session.receivedAt) }
+
+    private var liveMapExpired: Bool {
+        guard let liveMapExpiry else { return false }
+        return expiredLocationSnapshot == session.receivedAt || liveMapExpiry <= .now
+    }
+
+    private func expireLiveMap() async {
+        guard let expiry = liveMapExpiry else { return }
+        let stamp = session.receivedAt
+        do { try await Task.sleep(for: .seconds(max(0, expiry.timeIntervalSinceNow))) }
+        catch { return }
+        guard !Task.isCancelled, stamp == session.receivedAt else { return }
+        expiredLocationSnapshot = stamp
+        liveMapRoute = nil
+    }
+
+    private var liveMapIdentity: String? {
+        guard expiredLocationSnapshot != session.receivedAt, !isLocationStopPending else { return nil }
+        return room.liveMapIdentity(receivedAt: session.receivedAt)
+    }
+
+    private func liveStatusCard(_ sharing: LocationSettings) -> some View {
+        Panel {
+            LiveLocationStatus(room: room, sharing: sharing, receivedAt: session.receivedAt, expired: liveMapExpired)
+            if room.skipSharePending == true {
+                Text("下次入选时免公开共享。").font(.callout)
+            }
+            if room.skipShareActive == true {
+                Label("本轮免共享，已暂停位置上报。区域核验授权不变。", systemImage: "location.slash")
+                    .font(.callout)
+            }
+            if liveMapExpiry != nil, !liveMapExpired, !isLocationStopPending {
+                if room.liveLocationJoined == true {
+                    Label("已加入本轮 · 每 5 秒共享", systemImage: "checkmark.circle")
+                    mapButton("查看共享地图")
+                    if room.liveAutoConsent == true {
+                        Text("退出本轮后，仍每 30 秒向主持人发送位置。").font(.callout).foregroundStyle(.secondary)
+                    }
+                    exitRoundButton
+                } else {
+                    if room.liveLocationEligible == false {
+                        Text("你不在本轮共享名单中。")
+                    } else if room.skipShareActive != true {
+                        Text("加入后，每 5 秒向\(liveAudience)共享位置。").font(.callout)
+                        if sharing.retainLastPoint == true, let window = room.liveWindowId {
+                            historyOption(window: window, joined: false)
+                        }
+                        Button {
+                            let history = sharing.retainLastPoint == true && historyOptInWindow != nil && historyOptInWindow == room.liveWindowId
+                            Task { await joinLiveWindow(history: history, openMap: true) }
+                        } label: {
+                            Label("加入位置共享", systemImage: "location.fill").frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.borderedProminent).controlSize(.large)
+                        .disabled(session.busy || !session.canReachRoom)
+                    }
+                    if liveMapIdentity != nil {
+                        mapButton("只看地图")
+                    } else if sharing.audienceRule == "reciprocal" && room.skipShareActive != true {
+                        Text("加入本轮并成功发送位置后，才能查看他人的位置。").font(.callout).foregroundStyle(.secondary)
+                    }
+                }
+                if room.liveLocationJoined == true, sharing.retainLastPoint == true, let window = room.liveWindowId {
+                    historyOption(window: window, joined: true)
+                }
+            }
+        }
+    }
+
+    private func historyOption(window: String, joined: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Toggle("允许主持人回看本轮最后公开位置", isOn: Binding(
+                get: { joined ? room.historyConsent == true : historyOptInWindow == window },
+                set: { enabled in
+                    if joined { Task { await joinLiveWindow(history: enabled, openMap: false) } }
+                    else { historyOptInWindow = enabled ? window : nil }
+                }
+            ))
+            .disabled(session.busy || (joined && !session.canReachRoom))
+            Text("仅主持人可回看，赛后 24 小时删除。退出本轮会移除本轮记录。")
+                .font(.footnote).foregroundStyle(.secondary)
+        }
+    }
+
+    private func joinLiveWindow(history: Bool, openMap: Bool) async {
+        guard !isLocationStopPending, !liveMapExpired, let current = session.room,
+              current.code == room.code, current.viewer.id == room.viewer.id, current.liveWindowId == room.liveWindowId,
+              current.status == .active, current.locationSharing?.publicActive == true,
+              current.liveLocationJoined == true || openMap else { return }
+        var request: [String: Any] = ["enabled": true, "scope": "liveJoin"]
+        if let id = current.liveWindowId {
+            request["windowId"] = id
+            if current.locationSharing?.retainLastPoint == true { request["historyConsent"] = history }
+        }
+        guard await session.action("/v2/location/consent", request), !isLocationStopPending,
+              let latest = session.room, latest.code == room.code, latest.viewer.id == room.viewer.id,
+              latest.liveWindowId == room.liveWindowId, latest.liveLocationJoined == true,
+              let identity = latest.liveMapIdentity(receivedAt: session.receivedAt) else { return }
+        historyOptInWindow = nil
+        if openMap { liveMapRoute = identity }
+    }
+
+    private func mapButton(_ title: String) -> some View {
+        Button { liveMapRoute = liveMapIdentity } label: {
+            Label(title, systemImage: "map").frame(maxWidth: .infinity)
+        }
+        .controlSize(.large).buttonStyle(.bordered)
+    }
+
+    private var exitRoundButton: some View {
+        Button("退出本轮共享", role: .destructive) { stopSharedLocation(roundOnly: true) }
+            .frame(minHeight: 44)
+            .accessibilityHint(room.liveAutoConsent == true ? "退出后仍每 30 秒向主持人发送位置" : "退出后不再发送本轮共享位置")
+    }
+
+    private var liveMapPage: some View {
+        RoomScroll {
+            SessionFeedback(session: session)
+            if room.liveLocationJoined == true, !room.canDisplaySharedPlayers {
+                Label("等待本轮有效定位，暂时只能查看自己的位置。", systemImage: "location.circle")
+                    .font(.callout)
+            }
+            RoomLocationContent(room: room, showPenalties: false, receivedAt: session.receivedAt)
+            if room.liveLocationJoined == true {
+                Panel {
+                    locationDeliveryStatus
+                    if room.liveAutoConsent == true {
+                        Text("退出本轮后，仍每 30 秒向主持人发送位置。").font(.callout)
+                    }
+                    exitRoundButton
+                    Button("停止共享并撤回位置", role: .destructive) { stopSharedLocation() }
+                        .frame(minHeight: 44)
+                }
+            }
+        }
+        .navigationTitle("共享地图")
+        .toolbar {
+            if room.liveLocationJoined == true {
+                Button("退出本轮", role: .destructive) { stopSharedLocation(roundOnly: true) }
+            }
+        }
+        #if os(iOS)
+        .navigationBarTitleDisplayMode(.inline)
+        #endif
     }
 
     private var locationShortcut: some View {
         Button {
+            liveMapRoute = nil
             tab = .location
         } label: {
             HStack(spacing: 8) {
                 Image(systemName: "location").accessibilityHidden(true)
-                Text("共享受众 · \(locationAudience)")
+                Text(room.locationSharing?.sharingDisabled == true ? "位置共享已关闭" : "共享受众 · \(locationAudience)")
                     .font(.subheadline.weight(.medium))
                     .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 4)
@@ -678,11 +1120,11 @@ struct PlayerRoomView: View {
     }
 
     private var locationAudience: String {
-        if isLocationStopPending { return "本机已停止，等待撤回" }
+        if isLocationStopPending { return isRoundExitPending ? "本机已暂停，等待退出本轮" : "本机已停止，等待撤回" }
         guard locationPhase else { return "未共享给其他人" }
         if supportsLiveTracking {
             switch sharingMode {
-            case "live": return "本房间的玩家与主持人"
+            case "live": return liveAudience
             case "background": return "仅主持人"
             default: return "未共享给其他人"
             }
@@ -699,7 +1141,7 @@ struct PlayerRoomView: View {
     private var locationPhase: Bool { isLocationActive(room) }
 
     private func isLocationActive(_ state: RoomSnapshot) -> Bool {
-        state.viewer.active && [.active, .paused].contains(state.status)
+        state.viewer.active && (state.status == .active || (state.status == .paused && state.locationSharing?.liveTracking != true))
     }
 
     private var locationStopKey: String { "\(session.saved?.host ?? "")\n\(room.code)\n\(room.viewer.id)" }
@@ -708,11 +1150,14 @@ struct PlayerRoomView: View {
         (try? JSONDecoder().decode(Set<String>.self, from: pendingLocationRevocations)) ?? []
     }
 
-    private var isLocationStopPending: Bool { pendingLocationStopKeys.contains(locationStopKey) }
+    private var roundStopPrefix: String { locationStopKey + "\nround:" }
+    private var roundStopKey: String { roundStopPrefix + (room.liveWindowId ?? "legacy") }
+    private var isRoundExitPending: Bool { pendingLocationStopKeys.contains(roundStopKey) }
+    private var isLocationStopPending: Bool { pendingLocationStopKeys.contains(locationStopKey) || isRoundExitPending }
 
-    private func setLocationStopPending(_ pending: Bool) {
-        var keys = pendingLocationStopKeys
-        if pending { keys.insert(locationStopKey) }
+    private func setLocationStopPending(_ pending: Bool, roundOnly: Bool = false) {
+        var keys = pendingLocationStopKeys.filter { !$0.hasPrefix(roundStopPrefix) }
+        if pending { keys.insert(roundOnly ? roundStopKey : locationStopKey) }
         else { keys.remove(locationStopKey) }
         if let encoded = try? JSONEncoder().encode(keys) { pendingLocationRevocations = encoded }
     }
@@ -722,8 +1167,10 @@ struct PlayerRoomView: View {
             state.publicLocationConsent == true || state.positions?.contains(where: { $0.id == state.viewer.id }) == true
     }
 
-    private func stopSharedLocation() {
-        setLocationStopPending(true)
+    private func stopSharedLocation(roundOnly: Bool = false) {
+        liveMapRoute = nil
+        historyOptInWindow = nil
+        setLocationStopPending(true, roundOnly: roundOnly)
         locationRevocationAccepted = false
         manualLocationTask?.cancel()
         lastLocationAck = nil
@@ -737,17 +1184,25 @@ struct PlayerRoomView: View {
         sendingLocationRevocation = true
         defer { sendingLocationRevocation = false }
         var body: [String: Any] = ["enabled": false]
-        if supportsLiveTracking { body["scope"] = "liveStop" }
-        if await session.action("/v2/location/consent", body) {
+        let roundOnly = isRoundExitPending
+        if roundOnly {
+            body["scope"] = "liveJoin"
+            if let id = room.liveWindowId { body["windowId"] = id }
+        } else if supportsLiveTracking { body["scope"] = "liveStop" }
+        if await session.action("/v2/location/consent", body), roundOnly == isRoundExitPending {
             locationRevocationAccepted = true
             completeRevocationIfConfirmed()
         }
     }
 
     private func completeRevocationIfConfirmed() {
-        guard isLocationStopPending, let latest = session.room,
+        guard let latest = session.room,
               latest.code == room.code, latest.viewer.id == room.viewer.id else { return }
-        if !latest.canConfigure || (locationRevocationAccepted && !hasSharedLocation(in: latest)) {
+        let pending = pendingLocationStopKeys
+        guard pending.contains(locationStopKey) || pending.contains(where: { $0.hasPrefix(roundStopPrefix) }) else { return }
+        let exitedRound = !pending.contains(locationStopKey) &&
+            (!pending.contains(roundStopPrefix + (latest.liveWindowId ?? "legacy")) || latest.liveLocationJoined != true)
+        if !latest.canConfigure || exitedRound || (locationRevocationAccepted && !hasSharedLocation(in: latest)) {
             setLocationStopPending(false)
             locationRevocationAccepted = false
         }
@@ -761,22 +1216,19 @@ struct PlayerRoomView: View {
                 case "penalty": room.penaltyLocationConsent == true
                 case "public": room.publicLocationConsent == true
                 case "liveAuto": room.liveAutoConsent == true
-                case "liveJoin": room.liveLocationJoined == true
                 default: room.locationConsent == true
                 }
             },
             set: { enabled in Task {
                 guard scope == "penalty" || !isLocationStopPending else { return }
-                var request: [String: Any] = ["enabled": enabled, "scope": scope]
-                if scope == "liveJoin", let id = room.liveWindowId { request["windowId"] = id }
-                await session.action("/v2/location/consent", request)
+                await session.action("/v2/location/consent", ["enabled": enabled, "scope": scope])
             } }
         )
     }
 
     private var locationRun: String {
         let mayRun = scenePhase == .active || prefersBackgroundLocation
-        return "\(room.code)/\(mayRun ? sharingMode ?? "" : "")/\(mayRun && maySampleZone)/\(sharingInterval)/\(prefersBackgroundLocation)"
+        return "\(room.code)/\(room.liveWindowId ?? "")/\(mayRun ? sharingMode ?? "" : "")/\(mayRun && maySampleZone)/\(sharingInterval)/\(prefersBackgroundLocation)"
     }
 
     private var supportsLiveTracking: Bool { room.locationSharing?.liveTracking == true }
@@ -786,14 +1238,18 @@ struct PlayerRoomView: View {
         guard !isLocationStopPending, state.skipShareActive != true, state.locationSharing?.sharingDisabled != true, isLocationActive(state) else { return nil }
         if state.locationSharing?.liveTracking == true {
             if state.liveLocationEligible != false && state.liveLocationJoined == true
-                && state.locationSharing?.publicActive == true { return "live" }
+                && state.locationSharing?.publicActive == true {
+                guard let expiry = state.liveMapExpiry(receivedAt: session.receivedAt), expiry > .now else { return nil }
+                return "live"
+            }
             return state.liveAutoConsent == true ? "background" : nil
         }
         return state.locationSharing?.enabled == true && state.locationConsent == true ? "auto" : nil
     }
 
     private func manualSharingMode(in state: RoomSnapshot) -> String? {
-        guard !isLocationStopPending, state.skipShareActive != true, isLocationActive(state) else { return nil }
+        guard !isLocationStopPending, state.skipShareActive != true, state.locationSharing?.sharingDisabled != true,
+              isLocationActive(state) else { return nil }
         if state.locationSharing?.liveTracking == true { return automaticSharingMode(in: state) }
         return state.locationSharing?.enabled == true ? "once" : nil
     }
@@ -826,11 +1282,12 @@ struct PlayerRoomView: View {
             let position = try await sampler.sample()
             try Task.checkCancellation()
             guard let current = session.room, current.code == room.code, current.viewer.id == room.viewer.id else { return }
-            if let mode, mode == (manual ? manualSharingMode(in: current) : automaticSharingMode(in: current)) {
+            if let mode, (mode != "live" || current.liveWindowId == room.liveWindowId),
+               mode == (manual ? manualSharingMode(in: current) : automaticSharingMode(in: current)) {
                 do {
-                    try await session.submitLocation(position, mode: mode)
+                    let accepted = try await session.submitLocation(position, mode: mode)
                     try Task.checkCancellation()
-                    if !isLocationStopPending {
+                    if accepted && !isLocationStopPending {
                         lastLocationAck = Date()
                         locationError = nil
                     }
@@ -940,18 +1397,132 @@ struct PlayerRoomView: View {
     }
 
     private func taskState(_ task: GameTask) -> PlayerTaskState {
-        let records = room.myTaskReviews(for: task.id)
-        if records.contains(where: { $0.status == .approved }) { return .approved }
-        if !room.status.acceptsDrafts {
-            return records.contains(where: { $0.status == .pending }) ? .closed : .ended
+        room.playerTaskState(task, hasLocalDraft: localTaskDraftIDs.contains(task.id))
+    }
+}
+
+private struct PlayerPlanView: View {
+    @ObservedObject var session: GameSession
+
+    var body: some View {
+        RoomScroll {
+            if let room = session.room {
+                let slots = room.playerPlanSlots
+                if slots.isEmpty {
+                    Panel { Text("暂无后续安排。").foregroundStyle(.secondary) }
+                }
+                ForEach(slots) { slot in
+                    Panel {
+                        PlayerPlanSlotView(room: room, slot: slot, receivedAt: session.receivedAt, showTaskPreviews: true)
+                    }
+                }
+            }
         }
-        if records.contains(where: { $0.status == .pending }) { return .reviewing }
-        if task.expired == true { return .expired }
-        if task.eligible == false || !room.viewer.active { return .unavailable }
-        if records.contains(where: { $0.status == .draft }) { return .draft }
-        if records.contains(where: { $0.status == .rejected }) { return .returned }
-        if task.claimed { return .claimed }
-        return room.status == .active ? .available : .unavailable
+        .navigationTitle("比赛计划")
+    }
+}
+
+private struct PlayerPlanSlotView: View {
+    let room: RoomSnapshot
+    let slot: PlayerPlanSlot
+    let receivedAt: Date
+    var showTaskPreviews = false
+
+    var body: some View {
+        if room.status == .active {
+            TimelineView(.periodic(from: .now, by: 1)) { tick in
+                slotContent(seconds: room.playerPlanSeconds(for: slot, at: tick.date, receivedAt: receivedAt))
+            }
+        } else {
+            slotContent(seconds: room.playerPlanSeconds(for: slot, at: receivedAt, receivedAt: receivedAt))
+        }
+    }
+
+    private func slotContent(seconds: Int) -> some View {
+        let due = room.status == .active && seconds == 0
+        return VStack(alignment: .leading, spacing: 10) {
+            Text(slot.heading).font(.headline).accessibilityAddTraits(.isHeader)
+            VStack(alignment: .leading, spacing: 4) {
+                switch room.status {
+                case .waiting:
+                    Text("开赛后开始计时")
+                case .paused:
+                    Text("暂停中 · 剩余 \(playerCountdown(seconds))").monospacedDigit()
+                case .active:
+                    if due {
+                        Text("已到计划时间，等待同步…")
+                    } else {
+                        Text("还有 \(playerCountdown(seconds))").monospacedDigit()
+                        if let startsAt = slot.startsAt {
+                            Text("预计当地时间 \(startsAt.formatted(date: .abbreviated, time: .shortened))")
+                        }
+                    }
+                case .settling, .ended:
+                    EmptyView()
+                }
+            }
+            .font(.callout).foregroundStyle(.secondary)
+            if !due {
+                ForEach(slot.events) { event in
+                    PlayerPlanEventView(event: event, showTaskPreviews: showTaskPreviews)
+                }
+            }
+        }
+        .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+private struct PlayerPlanEventView: View {
+    let event: PlanEvent
+    let showTaskPreviews: Bool
+
+    private var label: (title: String, icon: String) {
+        switch event.kind {
+        case "tasks":
+            if let count = event.taskCount, count > 0 { return ("发布 \(count) 项任务", "checklist") }
+            return ("任务预告", "checklist")
+        case "location": return ("位置共享", "location")
+        case "notice": return ("公告", "bell")
+        default: return ("安排", "calendar")
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Label(label.title, systemImage: label.icon).font(.subheadline).foregroundStyle(.secondary)
+            if let title = event.title, !title.trimmed.isEmpty { Text(title).fontWeight(.semibold) }
+            if let note = event.note, !note.trimmed.isEmpty { Text(note).font(.callout) }
+            if showTaskPreviews, event.kind == "tasks", let details = event.details, !details.isEmpty {
+                DisclosureGroup("预览 \(details.count) 道题目") {
+                    VStack(alignment: .leading, spacing: 12) {
+                        Text("题目预告，发布后方可领取。").font(.callout).foregroundStyle(.secondary)
+                        ForEach(details.indices, id: \.self) { index in
+                            preview(details[index])
+                        }
+                    }
+                    .padding(.top, 8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+        }
+    }
+
+    private func preview(_ task: PlanTaskPreview) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(task.title).font(.subheadline.weight(.semibold))
+            if !task.prompt.trimmed.isEmpty { Text(task.prompt).font(.callout) }
+            VStack(alignment: .leading, spacing: 4) {
+                if let card = task.rewardCardTitle, !card.trimmed.isEmpty {
+                    Text("\(task.categoryLabel) · 奖励卡 \(card)")
+                } else {
+                    Text("\(task.categoryLabel) · \(task.points) 积分")
+                }
+                if let estimate = task.estimatedMinutes, estimate > 0 { Text("预计用时 \(estimate) 分钟") }
+                if let duration = task.durationMinutes, duration > 0 { Text("发布后限时 \(duration) 分钟") }
+                if task.teamOnce == true { Text("每队限一份通过的答案") }
+            }
+            .font(.callout).foregroundStyle(.secondary)
+        }
     }
 }
 
@@ -965,10 +1536,11 @@ private struct PlayerTaskView: View {
     var body: some View {
         RoomScroll {
             SessionFeedback(session: session)
-            if let room = session.room, let task = room.tasks.first(where: { $0.id == taskID }) {
+            if let room = session.room, let task = room.tasks.first(where: { $0.id == taskID && $0.published }) {
                 Panel {
-                    TaskCardText(task: task, reward: task.rewardCardId.map(room.cardName))
-                    if let minutes = task.estimatedMinutes {
+                    TaskCardText(task: task, reward: task.rewardCardId.map(room.cardName),
+                                 pausedDeadlineSeconds: room.pausedTaskDeadlineSeconds(task))
+                    if let minutes = task.estimatedMinutes, minutes > 0 {
                         Label("预计用时 \(minutes) 分钟", systemImage: "timer").font(.callout)
                     }
                 }
@@ -988,15 +1560,20 @@ private struct PlayerTaskView: View {
                             .buttonStyle(.bordered).controlSize(.large)
                     }
                 }
+                let hintCards = room.playerHintCards(for: task, reviews: records)
                 if let hint = task.hint {
                     Panel {
                         SectionTitle("已解锁的提示")
                         Text(hint).textSelection(.enabled)
                     }
-                } else if let card = usableHintCards(in: room, task: task, reviews: records).first {
+                } else if !hintCards.isEmpty {
                     Panel {
-                        Button("使用提示卡", systemImage: "lightbulb") { selectedHintCard = card }
-                            .buttonStyle(.bordered).controlSize(.large).disabled(session.busy)
+                        SectionTitle("使用提示卡")
+                        ForEach(hintCards) { card in
+                            let quantity = room.inventory?.first { $0.cardId == card.id }?.quantity ?? 0
+                            Button("\(card.title) · 剩 \(quantity) 张", systemImage: "lightbulb") { selectedHintCard = card }
+                                .buttonStyle(.bordered).controlSize(.large).disabled(session.busy || !session.canReachRoom)
+                        }
                     }
                 }
                 if let approved {
@@ -1013,6 +1590,7 @@ private struct PlayerTaskView: View {
                             ReviewEvidence(item: pending, session: session)
                         }
                     }
+                    if pending == nil { savedDraftPanel(editable) }
                 } else if task.teamTaken == true {
                     Panel { Text("队友撤回或被驳回后，你可以接着提交。").foregroundStyle(.secondary) }
                 } else if task.eligible == false || !room.viewer.active {
@@ -1021,11 +1599,14 @@ private struct PlayerTaskView: View {
                     PlayerTaskEditor(session: session, task: task, record: editable).id(editable?.id ?? task.id)
                 } else if room.status == .active {
                     Panel {
-                        Button("领取任务", systemImage: "plus.circle") {
-                            Task { await session.claimPlayerTask(task.id) }
-                        }.buttonStyle(.borderedProminent).controlSize(.large)
-                            .disabled(session.busy || !session.canReachRoom || room.isStayActive)
-                        if room.isStayActive { Text("滞留结束后可领取。").font(.callout) }
+                        TimelineView(.periodic(from: .now, by: 1)) { tick in
+                            let hasStay = room.playerStaySeconds(elapsed: tick.date.timeIntervalSince(session.receivedAt)) > 0
+                            Button("领取任务", systemImage: "plus.circle") {
+                                Task { await session.claimPlayerTask(task.id) }
+                            }.buttonStyle(.borderedProminent).controlSize(.large)
+                                .disabled(session.busy || !session.canReachRoom || hasStay)
+                            if hasStay { Text("滞留结束后可领取。").font(.callout) }
+                        }
                         if !session.canReachRoom {
                             Text("重新同步房间后即可领取。").font(.callout).foregroundStyle(.secondary)
                         }
@@ -1048,18 +1629,26 @@ private struct PlayerTaskView: View {
         }
     }
 
-    private func usableHintCards(in room: RoomSnapshot, task: GameTask, reviews: [RoomReview]) -> [MarketCard] {
-        guard room.status == .active, room.viewer.active, room.viewer.role == .human || room.viewer.role == .ghost,
-              task.published, task.eligible != false,
-              task.claimed, task.expired != true, task.hintAvailable == true, task.hint == nil,
-              !reviews.contains(where: { $0.status == .pending || $0.status == .approved }) else { return [] }
-        let available = Set((room.inventory ?? []).filter { $0.quantity > 0 }.map(\.cardId))
-        return (room.cards ?? []).filter { $0.effect == "taskHint" && available.contains($0.id) }
+    @ViewBuilder
+    private func savedDraftPanel(_ record: RoomReview?) -> some View {
+        let local = session.draft(for: taskID)
+        if local.editedLocally == true || !local.answer.isEmpty || local.photo != nil || local.removedPhoto == true {
+            Panel {
+                SectionTitle("本机草稿")
+                if !local.answer.isEmpty { Text(local.answer).textSelection(.enabled) }
+                if local.photo != nil { Text("这份草稿含本机照片。").font(.callout).foregroundStyle(.secondary) }
+            }
+        } else if let record, record.status == .draft {
+            Panel {
+                SectionTitle("房间草稿")
+                ReviewEvidence(item: record, session: session)
+            }
+        }
     }
 
     private func unlockHint(using cardID: String) async {
-        guard let room = session.room, let task = room.tasks.first(where: { $0.id == taskID }),
-              usableHintCards(in: room, task: task, reviews: room.myTaskReviews(for: taskID))
+        guard session.canReachRoom, let room = session.room, let task = room.tasks.first(where: { $0.id == taskID }),
+              room.playerHintCards(for: task, reviews: room.myTaskReviews(for: taskID))
                 .contains(where: { $0.id == cardID }) else { return }
         await session.action("/v2/tasks/\(taskID)/hint", ["cardId": cardID], success: "任务提示已解锁。")
     }
@@ -1100,13 +1689,16 @@ private struct PlayerTaskEditor: View {
             }
             PhotoEvidenceEditor(photo: $draft.photo, loading: $photoLoading, disabled: session.busy, changed: photoDidChange)
             LocalEvidenceStatus(edited: draft.editedLocally == true, failed: failedAction != nil)
-            Button(failedAction == "submit" ? "重试提交审核" : record?.status == .pending ? "保存修改并送审" : "提交审核", systemImage: "paperplane") {
-                Task { await send("submit") }
+            TimelineView(.periodic(from: .now, by: 1)) { tick in
+                let stay = session.room?.playerStaySeconds(elapsed: tick.date.timeIntervalSince(session.receivedAt)) ?? 0
+                Button(failedAction == "submit" ? "重试提交审核" : record?.status == .pending ? "保存修改并送审" : "提交审核", systemImage: "paperplane") {
+                    Task { await send("submit") }
+                }
+                .buttonStyle(.borderedProminent).controlSize(.large)
+                .disabled(session.busy || photoLoading || session.room?.status != .active || stay > 0
+                          || (record?.status == .pending && draft.editedLocally != true)
+                          || draft.answer.trimmed.isEmpty || draft.answer.trimmed.unicodeScalars.count > 1000)
             }
-            .buttonStyle(.borderedProminent).controlSize(.large)
-            .disabled(session.busy || photoLoading || session.room?.status != .active || session.room?.isStayActive == true
-                      || (record?.status == .pending && draft.editedLocally != true)
-                      || draft.answer.trimmed.isEmpty || draft.answer.trimmed.unicodeScalars.count > 1000)
             Button(draftSyncTitle, systemImage: "arrow.up.circle") {
                 Task { await send("draft") }
             }
@@ -1156,7 +1748,7 @@ private struct PlayerTaskEditor: View {
     }
 
     private func send(_ action: String) async {
-        if action == "submit", session.room?.isStayActive == true {
+        if action == "submit", session.isPlayerStayActive {
             session.feedback = "滞留期间可保存草稿，结束后再送审。"
             return
         }
@@ -1192,6 +1784,7 @@ private struct PlayerReviewView: View {
     let reviewID: String
     let onNextStep: () -> Void
     @State private var editingCapture = false
+    @State private var editingRedemption = false
     @State private var deleting = false
 
     private var item: RoomReview? { session.room?.reviewItems.first { $0.id == reviewID } }
@@ -1227,6 +1820,11 @@ private struct PlayerReviewView: View {
                             }
                         }.buttonStyle(.borderedProminent).controlSize(.large).disabled(session.busy)
                     }
+                    if item.kind == "redeem", let cardID = item.cardId, room.canEditRedemption(for: cardID) {
+                        Button("编辑用卡申请", systemImage: "pencil") { editingRedemption = true }
+                            .buttonStyle(.borderedProminent).controlSize(.large)
+                            .disabled(session.busy)
+                    }
                     if item.status == .draft {
                         Button("删除草稿", systemImage: "trash", role: .destructive) { deleting = true }
                             .buttonStyle(.bordered).controlSize(.large).disabled(session.busy)
@@ -1238,18 +1836,167 @@ private struct PlayerReviewView: View {
         .sheet(isPresented: $editingCapture) {
             if let item { CaptureSheet(session: session, record: item) }
         }
+        .sheet(isPresented: $editingRedemption) {
+            if let item, let cardID = item.cardId {
+                PlayerRedemptionSheet(session: session, cardID: cardID, reviewID: item.id)
+            }
+        }
         .confirmationDialog("删除草稿？", isPresented: $deleting, titleVisibility: .visible) {
             Button("删除草稿", role: .destructive) {
-                guard let item else { return }
+                guard let item, let room = session.room else { return }
+                var request = ["id": item.id, "kind": item.kind, "action": "delete"]
+                if item.kind == "redeem" {
+                    guard let cardID = item.cardId,
+                          let redemption = room.playerRedemptionRequest(cardID: cardID, reviewID: item.id, action: .delete) else { return }
+                    request = redemption
+                }
                 Task {
-                    if await session.action("/v2/reviews", ["id": item.id, "kind": item.kind, "action": "delete"], success: "草稿已删除。") {
+                    if await session.action("/v2/reviews", request, success: "草稿已删除。") {
                         if let taskID = item.taskId { session.saveDraft(TaskDraft(), taskID: taskID) }
                         if item.kind == "capture" { session.saveDraft(TaskDraft(), taskID: CaptureSheet.draftKey(item)) }
+                        if item.kind == "redeem", let cardID = item.cardId {
+                            session.saveDraft(TaskDraft(), taskID: PlayerRedemptionSheet.draftKey(cardID: cardID, reviewID: item.id))
+                        }
                     }
                 }
             }
             Button("取消", role: .cancel) {}
         }
+    }
+}
+
+private struct PlayerRedemptionSheet: View {
+    @ObservedObject var session: GameSession
+    let cardID: String
+    var reviewID: String? = nil
+    @Environment(\.dismiss) private var dismiss
+    @State private var targetReviewID: String?
+    @State private var answer = ""
+    @State private var edited = false
+    @State private var failedAction: PlayerRedemptionAction?
+    @State private var loaded = false
+
+    private var record: RoomReview? {
+        guard let targetReviewID else { return nil }
+        return session.room?.playerRedemptionRecord(id: targetReviewID, cardID: cardID)
+    }
+
+    private var canEdit: Bool {
+        guard loaded, session.room?.canEditRedemption(for: cardID) == true else { return false }
+        return targetReviewID == nil || record?.isEditable == true
+    }
+
+    private var overLimit: Bool { answer.trimmed.unicodeScalars.count > 1_000 }
+    private var localKey: String { Self.draftKey(cardID: cardID, reviewID: targetReviewID) }
+
+    static func draftKey(cardID: String, reviewID: String?) -> String {
+        "local-redeem/\(cardID)/\(reviewID ?? "new")"
+    }
+
+    var body: some View {
+        NavigationStack {
+            RoomScroll {
+                SessionFeedback(session: session)
+                if let room = session.room {
+                    Panel {
+                        SectionTitle(room.cardName(cardID))
+                        if let record, record.status == .rejected, let note = record.note, !note.isEmpty {
+                            Text("审核说明 · \(note)").font(.callout)
+                        }
+                        Text("主持人通过后扣除 1 张卡。").font(.callout).foregroundStyle(.secondary)
+                        Text("使用说明（可选）").font(.headline)
+                        TextEditor(text: Binding(get: { answer }, set: { value in
+                            answer = value
+                            edited = true
+                            failedAction = nil
+                            saveLocally()
+                        }))
+                        .frame(minHeight: 100)
+                        .accessibilityLabel("使用说明（可选）")
+                        .disabled(!canEdit || session.busy)
+                        if overLimit { Text("说明最多 1,000 字。").font(.callout).foregroundStyle(.orange) }
+                        LocalEvidenceStatus(edited: edited, failed: failedAction != nil)
+                        if room.status == .paused {
+                            Text("暂停中可保存草稿，恢复后可提交用卡申请。").font(.callout).foregroundStyle(.secondary)
+                        }
+                        if loaded, !canEdit {
+                            Text("当前无法修改这份申请。").font(.callout).foregroundStyle(.secondary)
+                        }
+                        let pendingElsewhere = room.hasOtherPendingRedemption(for: cardID, reviewID: targetReviewID)
+                        if pendingElsewhere {
+                            Text("这张卡已有一份申请在审核中。可在审核页查看。").font(.callout).foregroundStyle(.secondary)
+                        }
+                        if !session.canReachRoom {
+                            Text("房间连接中断，编辑内容会保存在本机。恢复连接后可手动同步或提交。")
+                                .font(.callout).foregroundStyle(.secondary)
+                        }
+                        Button(failedAction == .submit ? "重试提交用卡申请" : "提交用卡申请", systemImage: "paperplane") {
+                            Task { await send(.submit) }
+                        }
+                        .buttonStyle(.borderedProminent).controlSize(.large)
+                        .disabled(!canEdit || session.busy || room.status != .active || overLimit || pendingElsewhere
+                                  || (record?.status == .pending && !edited))
+                        Button(draftButtonTitle, systemImage: "arrow.up.circle") { Task { await send(.draft) } }
+                            .buttonStyle(.bordered).controlSize(.large)
+                            .disabled(!canEdit || session.busy || overLimit)
+                        if edited {
+                            Button("还原本机改动", role: .destructive) {
+                                session.saveDraft(TaskDraft(), taskID: localKey)
+                                answer = record?.answer ?? ""
+                                edited = false
+                                failedAction = nil
+                            }.disabled(session.busy)
+                        }
+                    }
+                }
+            }
+            .navigationTitle("申请使用卡片")
+            .toolbar { Button("关闭") { dismiss() }.disabled(session.busy) }
+        }
+        .task {
+            guard !loaded else { return }
+            targetReviewID = reviewID ?? session.room?.editableRedemption(for: cardID)?.id
+            var local = session.draft(for: localKey)
+            // A submission may have reached the room before the response was lost.
+            if let targetReviewID, local.editedLocally != true,
+               session.room?.editableRedemption(for: cardID)?.id == targetReviewID {
+                let newKey = Self.draftKey(cardID: cardID, reviewID: nil)
+                let unsynced = session.draft(for: newKey)
+                if unsynced.editedLocally == true {
+                    local = unsynced
+                    session.saveDraft(local, taskID: localKey)
+                    session.saveDraft(TaskDraft(), taskID: newKey)
+                }
+            }
+            edited = local.editedLocally == true
+            answer = edited ? local.answer : record?.answer ?? ""
+            loaded = true
+        }
+    }
+
+    private var draftButtonTitle: String {
+        if failedAction == .draft { return "重试同步草稿" }
+        if record?.status == .pending { return "撤回审核并同步为草稿" }
+        return "同步草稿到房间"
+    }
+
+    private func saveLocally() {
+        session.saveDraft(TaskDraft(answer: answer, editedLocally: true), taskID: localKey)
+    }
+
+    private func send(_ action: PlayerRedemptionAction) async {
+        guard canEdit, !session.busy,
+              let request = session.room?.playerRedemptionRequest(cardID: cardID, reviewID: targetReviewID,
+                                                                  action: action, answer: answer) else { return }
+        edited = true
+        saveLocally()
+        let success = action == .draft ? "用卡草稿已同步。" : "用卡申请已送审，暂未扣卡。"
+        guard session.canReachRoom, await session.action("/v2/reviews", request, success: success) else {
+            failedAction = action
+            return
+        }
+        session.saveDraft(TaskDraft(), taskID: localKey)
+        dismiss()
     }
 }
 

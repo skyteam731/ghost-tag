@@ -12,7 +12,9 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.List
 import androidx.compose.material.icons.outlined.Home
@@ -50,6 +52,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import java.time.Instant
 import java.util.Locale
 import kotlinx.coroutines.delay
 
@@ -63,6 +66,65 @@ private enum class RoomTab(val label: String, val icon: ImageVector) {
 
 internal data class RoomDestination(val screen: String, val target: String?, val roomCode: String?)
 
+internal data class TaskRecommendation(val task: GameTask, val local: ReviewDraft?, val review: Review?) {
+    val reason: String get() = when {
+        local != null -> "本机有草稿，可接着填写。"
+        review?.status == "rejected" -> "凭证已退回，可按审核意见修改。"
+        review?.status == "draft" -> "已有草稿，可接着填写。"
+        task.claimed -> "已领取，完成后可提交凭证。"
+        task.estimatedMinutes != null -> "按预计耗时，可以在截止前完成。"
+        else -> "暂无预计用时，请按剩余时间安排。"
+    }
+}
+
+internal fun Room.recommendTask(localDrafts: List<ReviewDraft>, now: Instant): TaskRecommendation? {
+    if (!viewerCanPlay()) return null
+    val matchEnd = matchDeadline()
+    val localByTask = localDrafts.filter { it.kind == "task" }.associateBy(ReviewDraft::taskId)
+    val reviewsByTask = reviews.filter { it.kind == "task" }.groupBy(Review::taskId)
+    return tasks.asSequence().filter { task ->
+        val end = minOf(task.endsAt ?: matchEnd, matchEnd)
+        task.published && task.eligible && !task.teamTaken && !task.expired && end > now &&
+            task.estimatedMinutes?.takeIf { it > 0 }?.let { now.plusSeconds(it * 60L) <= end } != false &&
+            reviewsByTask[task.id].orEmpty().none { it.status == "approved" || it.status == "pending" }
+    }.map { task ->
+        TaskRecommendation(task, localByTask[task.id], reviewsByTask[task.id].orEmpty().preferredTaskReview())
+    }.minWithOrNull(compareBy({ it.local == null && it.review?.status !in setOf("draft", "rejected") },
+        { !it.task.claimed }, { (it.task.estimatedMinutes ?: 0) <= 0 }, { it.task.endsAt ?: Instant.MAX },
+        { it.task.estimatedMinutes?.takeIf { minutes -> minutes > 0 } ?: Int.MAX_VALUE }, { it.task.id }))
+}
+
+internal fun Room.nextWaveText(elapsedSeconds: Long): String? {
+    if (planEvents != null) return null
+    val wave = nextWave ?: return null
+    val schedule = if (wave.minute == 0) "开赛时发布 ${wave.count} 项任务" else "第 ${wave.minute} 分钟发布 ${wave.count} 项任务"
+    return when (phase) {
+        Phase.WAITING -> schedule
+        Phase.PAUSED -> "下一批 ${wave.count} 项任务 · 暂停中，剩余 ${remainingTimeText(wave.inSeconds.toLong())}"
+        Phase.ACTIVE -> {
+            val left = (wave.inSeconds - elapsedSeconds).coerceAtLeast(0)
+            if (left == 0L) "下一批 ${wave.count} 项任务 · 等待同步发布状态" else
+                "下一批 ${wave.count} 项任务 · ${remainingTimeText(left)}后发布"
+        }
+        else -> null
+    }
+}
+
+internal fun remainingTimeText(seconds: Long) = "${seconds / 60} 分 ${seconds % 60} 秒"
+
+@Composable
+internal fun roomElapsedMillis(phase: Phase?, receivedAt: Long): Long {
+    fun elapsed() = (SystemClock.elapsedRealtime() - receivedAt).coerceAtLeast(0L)
+    var millis by remember(phase, receivedAt) { mutableStateOf(if (phase == Phase.ACTIVE) elapsed() else 0L) }
+    LaunchedEffect(phase, receivedAt) {
+        while (phase == Phase.ACTIVE) {
+            delay(1000)
+            millis = elapsed()
+        }
+    }
+    return millis
+}
+
 @Composable
 internal fun RoomScreen(state: PlayerState, model: PlayerModel, destination: RoomDestination?, clearDestination: () -> Unit) {
     val session = state.session ?: return
@@ -70,14 +132,22 @@ internal fun RoomScreen(state: PlayerState, model: PlayerModel, destination: Roo
     var leave by rememberSaveable(session.playerId) { mutableStateOf(false) }
     var showPlayers by rememberSaveable(session.playerId) { mutableStateOf(false) }
     var showHistory by rememberSaveable(session.playerId) { mutableStateOf(false) }
+    var showPlan by rememberSaveable(session.playerId) { mutableStateOf(false) }
+    val gameListState = rememberLazyListState()
     var noticeId by rememberSaveable(session.playerId) { mutableStateOf<String?>(null) }
     var targetId by rememberSaveable(session.playerId) { mutableStateOf<String?>(null) }
     var initialDrafts by rememberSaveable(session.playerId) { mutableStateOf(false) }
     val room = state.room
 
+    var liveMap by rememberSaveable(session.playerId, room?.phase, room?.liveWindowId, room?.locationSharing?.publicActive) {
+        mutableStateOf<LiveMapRoute?>(null)
+    }
+
     fun navigate(screen: String, target: String? = null) {
+        liveMap = null
         targetId = target
         showHistory = false
+        showPlan = false
         if (screen == "PLAYERS") {
             showPlayers = true
             return
@@ -96,6 +166,9 @@ internal fun RoomScreen(state: PlayerState, model: PlayerModel, destination: Roo
     LaunchedEffect(room?.phase) {
         if (room?.phase == Phase.ENDED) tab = RoomTab.GAME
     }
+    LaunchedEffect(room?.canShowMatchPlan()) {
+        if (room?.canShowMatchPlan() == false) showPlan = false
+    }
     LaunchedEffect(destination, room?.revision) {
         if (destination != null && room != null) {
             if (destination.roomCode == null || destination.roomCode == room.code) navigate(destination.screen, destination.target)
@@ -107,6 +180,10 @@ internal fun RoomScreen(state: PlayerState, model: PlayerModel, destination: Roo
         ReviewEditor(room, state, editor, model)
         return
     }
+    if (showPlan && room?.canShowMatchPlan() == true) {
+        MatchPlanScreen(room, state, { showPlan = false })
+        return
+    }
     if (showHistory) {
         MatchHistory(state.history, { showHistory = false }) { entry -> navigate(entry.destination, entry.target) }
         return
@@ -114,6 +191,10 @@ internal fun RoomScreen(state: PlayerState, model: PlayerModel, destination: Roo
     val notice = room?.notices?.firstOrNull { it.id == noticeId }
     if (room != null && notice != null) {
         AnnouncementDetail(room, notice, state, model) { noticeId = null }
+        return
+    }
+    if (room != null && tab == RoomTab.LOCATION && liveMap != null) {
+        LocationTab(Modifier.fillMaxSize(), room, state, model, liveMap) { liveMap = it }
         return
     }
     BackHandler(enabled = showPlayers || tab != RoomTab.GAME) {
@@ -164,11 +245,12 @@ internal fun RoomScreen(state: PlayerState, model: PlayerModel, destination: Roo
         } else {
             val tabModifier = Modifier.weight(1f)
             when (tab) {
-                RoomTab.GAME -> GameTab(tabModifier, room, state, model, ::navigate) { showHistory = true }
+                RoomTab.GAME -> GameTab(tabModifier, gameListState, room, state, model, ::navigate,
+                    onPlan = { showPlan = true }, onHistory = { showHistory = true })
                 RoomTab.TASKS -> TasksTab(tabModifier, room, state, model, targetId)
                 RoomTab.CARDS -> CardsTab(tabModifier, room, state, model, targetId)
                 RoomTab.REVIEW -> ReviewCenter(tabModifier, room, state, model, initialDrafts)
-                RoomTab.LOCATION -> LocationTab(tabModifier, room, state, model)
+                RoomTab.LOCATION -> LocationTab(tabModifier, room, state, model, null) { liveMap = it }
             }
             HorizontalDivider(color = Line)
             NavigationBar(containerColor = Paper, contentColor = Ink, windowInsets = WindowInsets(0, 0, 0, 0)) {
@@ -200,8 +282,8 @@ internal fun RoomScreen(state: PlayerState, model: PlayerModel, destination: Roo
 
 @Composable
 private fun GameTab(
-    modifier: Modifier, room: Room, state: PlayerState, model: PlayerModel, navigate: (String, String?) -> Unit,
-    onHistory: () -> Unit
+    modifier: Modifier, listState: LazyListState, room: Room, state: PlayerState, model: PlayerModel,
+    navigate: (String, String?) -> Unit, onPlan: () -> Unit, onHistory: () -> Unit
 ) {
     var allTodos by rememberSaveable { mutableStateOf(false) }
     val tasks = room.tasks.associateBy(GameTask::id)
@@ -209,12 +291,10 @@ private fun GameTab(
     val taskReviewEntries = room.reviews.filter { it.kind == "task" }
     val taskReviews = taskReviewEntries.groupBy(Review::taskId)
     val pending = taskReviewEntries.filter { it.status == "pending" }
-    val recommendedTask = if (room.viewerCanPlay()) {
-        room.tasks.filter { task ->
-            task.published && task.eligible && !task.expired &&
-                taskReviews[task.id].orEmpty().none { it.status == "approved" || it.status == "pending" }
-        }.minWithOrNull(compareBy({ !it.claimed }, { it.estimatedMinutes ?: Int.MAX_VALUE }))
-    } else null
+    val elapsedMillis = roomElapsedMillis(room.phase, state.roomReceivedAt)
+    val now = room.playingTime(elapsedMillis)
+    val recommendation = room.recommendTask(state.localDrafts, now)
+    val recommendedTask = recommendation?.task
     val localTaskIds = state.localDrafts.mapNotNull(ReviewDraft::taskId).toSet()
     val actionable = room.todos.filter { todo ->
         when (todo.kind) {
@@ -236,7 +316,8 @@ private fun GameTab(
     }
     val localTodos = state.localDrafts.filter { draft ->
         room.phase in setOf(Phase.ACTIVE, Phase.PAUSED) &&
-            (draft.taskId == null || tasks[draft.taskId]?.let { it != recommendedTask && it.eligible && !it.expired } == true)
+            (draft.taskId == null || tasks[draft.taskId]?.let { it.eligible && !it.expired } == true) &&
+            draft.key != recommendation?.local?.key
     }.associateBy { "local-${it.key}" }
     val sortedTodos = (actionable + localTodos.map { (id, draft) ->
         Todo(id, "local", draft.title, "继续编辑本机草稿", null, 96)
@@ -247,12 +328,16 @@ private fun GameTab(
             candidate.active && candidate.role == Role.HUMAN &&
                 room.captures.none { it.ghostId == room.viewer.id && it.targetId == candidate.id && it.status == "pending" }
         }
-    LazyColumn(modifier.fillMaxWidth(), contentPadding = ContentPadding, verticalArrangement = Arrangement.spacedBy(14.dp)) {
+    LazyColumn(modifier.fillMaxWidth(), state = listState, contentPadding = ContentPadding,
+        verticalArrangement = Arrangement.spacedBy(14.dp)) {
         item { GameBoard(room, state) }
         if (state.syncProblem != null || state.actionError != null || state.success != null) item { CommonFeedback(state) }
+        if (room.canShowMatchPlan()) {
+            item(key = "match-plan") { MatchPlanPreview(room, elapsedMillis, onPlan) }
+        }
         if (room.viewer.active && room.phase != Phase.ENDED) {
             item {
-                NextStep(room, recommendedTask, pending, state, model, navigate)
+                NextStep(room, recommendation, pending, state, model, now, elapsedMillis / 1000, navigate)
             }
         }
         item { SecondaryAction("消息记录", onHistory, Modifier.fillMaxWidth()) }
@@ -316,12 +401,14 @@ private fun GameTab(
 
 @Composable
 private fun NextStep(
-    room: Room, task: GameTask?, pending: List<Review>, state: PlayerState, model: PlayerModel,
+    room: Room, recommendation: TaskRecommendation?, pending: List<Review>, state: PlayerState, model: PlayerModel,
+    now: Instant, elapsedSeconds: Long,
     navigate: (String, String?) -> Unit
 ) {
     GameCard {
         val readyPlayerIds = room.readyPlayerIds
         SectionTitle(if (room.phase == Phase.WAITING && readyPlayerIds != null) "赛前准备" else "接下来")
+        room.nextWaveText(elapsedSeconds)?.let { Text(it, style = MaterialTheme.typography.bodyMedium) }
         when (room.phase) {
             Phase.WAITING -> {
                 if (readyPlayerIds == null) {
@@ -343,6 +430,9 @@ private fun NextStep(
                 SecondaryAction("查看房间成员", { navigate("PLAYERS", null) }, Modifier.fillMaxWidth())
             }
             Phase.PAUSED -> {
+                room.staySecondsAt(now).takeIf { it > 0 }?.let {
+                    Text("滞留已暂停 · 剩余 ${remainingTimeText(it)}")
+                }
                 Text("可以先读任务说明、准备凭证。主持人恢复比赛后，可领取任务并提交审核。")
                 SecondaryAction("查看任务", { navigate("TASKS", null) }, Modifier.fillMaxWidth())
             }
@@ -356,26 +446,28 @@ private fun NextStep(
                             style = MaterialTheme.typography.bodyMedium)
                     }
                 }
-                if (room.isStayRestricted()) {
-                    Text("原地滞留至 ${MatchTime.format(room.stayUntil)}，可继续写草稿。")
-                    SecondaryAction("查看任务", { navigate("TASKS", null) }, Modifier.fillMaxWidth())
-                } else if (task != null) {
+                val isHeld = room.isStayRestricted(now)
+                if (isHeld) Text("滞留剩余 ${remainingTimeText(room.staySecondsAt(now))}，可继续写草稿。")
+                if (recommendation != null) {
+                    val (task, local, review) = recommendation
                     Text(task.title, style = MaterialTheme.typography.titleMedium)
-                    val reward = task.rewardCardId?.let { cardId -> room.cards.firstOrNull { it.id == cardId }?.title ?: "卡片" }
-                        ?: "${task.points} 分"
-                    val metadata = listOfNotNull("奖励 $reward", task.estimatedMinutes?.let { "预计 $it 分钟" })
+                    val metadata = listOfNotNull("奖励 ${room.taskReward(task)}", task.estimatedMinutes?.let { "预计 $it 分钟" })
                     Text(metadata.joinToString(" · "), color = QuietInk, style = MaterialTheme.typography.bodyMedium)
+                    Text(recommendation.reason)
                     val openTask = { navigate("TASKS", task.id) }
-                    if (task.claimed) {
-                        Text("已领取。完成任务后，填写凭证并提交审核。")
-                        PrimaryAction("继续任务", openTask, Modifier.fillMaxWidth())
-                    } else {
-                        PrimaryAction("领取任务", { model.claim(task) }, Modifier.fillMaxWidth(),
-                            enabled = state.busy == null && state.syncProblem == null)
-                        SecondaryAction("查看任务说明", openTask, Modifier.fillMaxWidth())
+                    val enabled = state.busy == null
+                    when {
+                        local != null -> PrimaryAction("继续草稿", { model.openLocalDraft(local) }, Modifier.fillMaxWidth(), enabled = enabled)
+                        review?.status == "draft" -> PrimaryAction("继续草稿", { model.openReview(review) }, Modifier.fillMaxWidth(), enabled = enabled)
+                        review?.status == "rejected" -> PrimaryAction("修改退回凭证", { model.openReview(review) }, Modifier.fillMaxWidth(), enabled = enabled)
+                        !task.claimed -> PrimaryAction("领取并填写凭证", { model.claim(task, openEditor = true) }, Modifier.fillMaxWidth(),
+                            enabled = enabled && !isHeld && state.syncProblem == null)
+                        else -> PrimaryAction("填写凭证", { model.editTask(task.id) }, Modifier.fillMaxWidth(), enabled = enabled)
                     }
+                    SecondaryAction("查看任务说明", openTask, Modifier.fillMaxWidth())
                 } else {
-                    Text(if (pending.isEmpty()) "目前没有可参加的任务，请留意主持人公告。" else "你可以先查看审核进度，或留意新的任务。")
+                    Text(if (pending.isEmpty()) "目前暂无合适的推荐。可打开任务列表查看。" else "你可以先查看审核进度，或留意新的任务。")
+                    if (pending.isEmpty()) SecondaryAction("查看任务", { navigate("TASKS", null) }, Modifier.fillMaxWidth())
                 }
                 if (pending.isNotEmpty()) {
                     SecondaryAction("查看审核", { navigate("REVIEW", pending.singleOrNull()?.id) }, Modifier.fillMaxWidth())

@@ -19,9 +19,87 @@ tags:
   - name: 卡片
   - name: 审核
   - name: 位置
+  - name: 赛报
   - name: 健康检查
 
 paths:
+  /archive:
+    post:
+      tags: [赛报]
+      operationId: archiveAccess
+      summary: 按授权列出赛报，或用本机管理员签名管理个人权限和申请主持凭证
+      description: |
+        个人密钥只允许 list。管理员请求的签名格式见 docs/native-location.md。
+        save 创建时上传随机密钥全文的 SHA-256 摘要，编辑时省略摘要。撤销不可恢复。
+        host 仅供已绑定的管理员申请 24 小时主持凭证。赛报不含共享坐标、附件、凭证或房间码。
+      security:
+        - OwnerSignature: []
+        - BearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [action]
+              properties:
+                action: {type: string, enum: [list, save, revoke, host]}
+                id: {type: string, format: uuid, description: save 和 revoke 必填}
+                name: {type: string, minLength: 1, maxLength: 60}
+                matchIds:
+                  type: array
+                  minItems: 1
+                  maxItems: 300
+                  uniqueItems: true
+                  items: {type: string, format: uuid}
+                digest: {type: string, format: byte, writeOnly: true}
+      responses:
+        '200':
+          description: 当前身份可读的赛报和权限。个人密钥的 keys 恒为空。
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [matches, owner, keys]
+                properties:
+                  owner: {type: boolean}
+                  hostTicket: {type: string, description: 仅 host 返回}
+                  keys:
+                    type: array
+                    items:
+                      type: object
+                      required: [id, name, matchIds]
+                      properties:
+                        id: {type: string, format: uuid}
+                        name: {type: string}
+                        matchIds:
+                          type: array
+                          items: {type: string, format: uuid}
+                  matches:
+                    type: array
+                    items:
+                      type: object
+                      required: [id, name, finishedAt, durationMinutes, scores, result, players, taskCount]
+                      properties:
+                        id: {type: string, format: uuid}
+                        name: {type: string}
+                        finishedAt: {type: string, format: date-time}
+                        durationMinutes: {type: integer}
+                        scores:
+                          $ref: '#/components/schemas/Scores'
+                        result:
+                          $ref: '#/components/schemas/Result'
+                        players:
+                          type: array
+                          items:
+                            $ref: '#/components/schemas/Player'
+                        taskCount: {type: integer}
+        default:
+          $ref: '#/components/responses/Error'
+
   /rooms:
     post:
       tags: [房间]
@@ -352,6 +430,7 @@ paths:
       description: |
         省略 id 新建，已知 id 编辑。可修改内置任务，也可保存自定义任务。已截止的任务不能重开。
         endsAt 和 durationMinutes 选择其一。相对时长从发布时起算，已发布任务保持相同相对时长时保留原截止。
+        未发布任务的放题时刻通过比赛计划管理。定时放题只支持不限时或相对时长。
         区域规则需要任务截止时间。整局结算优先于任务和区域判定。
       operationId: configureTaskV2
       parameters:
@@ -419,6 +498,42 @@ paths:
       responses:
         '200':
           $ref: '#/components/responses/Ok'
+        default:
+          $ref: '#/components/responses/Error'
+
+  /rooms/{code}/v2/plan:
+    parameters:
+      - $ref: '#/components/parameters/RoomCode'
+    post:
+      tags: [房间]
+      operationId: editMatchPlanV2
+      summary: 主持人添加、修改或移除一项比赛计划
+      description: |
+        等待、进行或暂停时均可编排尚未到点的事件。分钟按比赛已用时间计算，暂停时停止计时。
+        同一分钟可各安排一项放题、位置共享和定时提醒。修改后可重新获取快照查看计划。
+        放题到点发布所有关联任务，限时任务从计划时刻起计时。空放题事件到点发布提醒。
+        位置共享沿用房间时刻表。已关闭位置共享的房间须先开启，自动或循环模式须先改为手动或时刻表。
+        修改未来时刻会保留当前公开共享轮次。上一轮尚未结束时会跳过重叠时刻。
+        定时提醒到点发布为公告，只有开启 showNote 时才附上备注。
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PlanEdit'
+      responses:
+        '200':
+          $ref: '#/components/responses/Ok'
+        '403':
+          $ref: '#/components/responses/Error'
+        '409':
+          description: 计划版本不符、事件已到点、同类时刻已占用，或比赛阶段和共享模式不允许本次修改。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
         default:
           $ref: '#/components/responses/Error'
 
@@ -517,8 +632,10 @@ paths:
       tags: [审核]
       summary: 玩家编辑草稿或提交审核
       description: |
-        支持任务、抓捕和购买。省略 id 新建，指定 id 只能编辑本人的可改记录。删除仅适用于草稿。
+        支持任务、抓捕、购买和手动用卡。省略 id 新建，指定 id 只能编辑本人的可改记录。删除仅适用于草稿。
         比赛进行中可提交。任务需要领取、满足资格、未截止并提供文字。抓捕需要鬼队身份、活跃的人队目标和 JPEG 照片。
+        手动用卡使用 kind 为 redeem、必填 cardId 和可选 answer。只能申请持有且没有自动效果的卡片，同一卡片最多一项待审申请。
+        暂停时仍可保存或删除用卡草稿。修订时沿用原申请 id 和 cardId，提交申请时暂不扣卡。
         任务截止时保留待审记录。照片和答案仅在审核及本人视角可用，草稿仅本人可见。
       operationId: saveReviewV2
       parameters:
@@ -539,9 +656,11 @@ paths:
       tags: [审核]
       summary: 主持人处理一条待审记录
       description: |
-        抓捕确认发送 confirm，任务、购买和分数审核通过发送 approve，驳回发送 reject。
+        抓捕确认发送 confirm，任务、购买、手动用卡和分数审核通过发送 approve，驳回发送 reject。
         支持此契约的客户端应回传快照中的 expectedRevision。曾编辑的凭证必须提供匹配版本，过期或缺少版本返回 409。
         结算期间可继续核查已经受理的抓捕，确认后鬼队获胜。任务与购买审核通过可发放对应奖励或卡片。
+        比赛进行或暂停时可批准手动用卡。主持人批准时重新校验玩家仍在场且持有该卡，再将一张卡记为已使用，积分保持原值。
+        驳回时保留卡片，终局自动关闭待审用卡申请。
       operationId: decideReviewV2
       parameters:
         - $ref: '#/components/parameters/IdempotencyKey'
@@ -577,6 +696,95 @@ paths:
               schema:
                 type: string
                 format: binary
+        default:
+          $ref: '#/components/responses/Error'
+
+  /rooms/{code}/v2/match:
+    parameters:
+      - $ref: '#/components/parameters/RoomCode'
+    post:
+      tags: [房间]
+      operationId: editPausedMatch
+      summary: 主持人暂停后修改名称与总时长，保留已用时间、角色和积分
+      description: 新总时长须大于已用时间。缩短比赛前应先移除或提前安排新终点及之后的计划事件。
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [name, durationMinutes, reason, expectedRevision]
+              properties:
+                name: {type: string, minLength: 1, maxLength: 60}
+                durationMinutes: {type: integer, minimum: 1, maximum: 720}
+                reason: {type: string, minLength: 1, maxLength: 250}
+                expectedRevision: {type: integer, minimum: 1}
+      responses:
+        '200':
+          $ref: '#/components/responses/Ok'
+        default:
+          $ref: '#/components/responses/Error'
+
+  /rooms/{code}/v2/location/end:
+    parameters:
+      - $ref: '#/components/parameters/RoomCode'
+    post:
+      tags: [位置]
+      operationId: endLiveWindow
+      summary: 主持人结束指定轮次，支持手动、分轮和时刻表
+      description: 仅当前 liveWindowId 有效。已错过的时刻不补开。过时请求返回 409。
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [windowId]
+              properties:
+                windowId: {type: string, minLength: 1}
+      responses:
+        '200':
+          $ref: '#/components/responses/Ok'
+        default:
+          $ref: '#/components/responses/Error'
+
+  /rooms/{code}/v2/location/history:
+    parameters:
+      - $ref: '#/components/parameters/RoomCode'
+    get:
+      tags: [位置]
+      operationId: locationHistory
+      summary: 仅主持人按需读取已结束轮次中获准回看的最后公开点
+      description: 比赛停表进入结算或直接结束后 24 小时失效。未获授权的轮次没有坐标。不会返回私下位置、区域样本或连续轨迹。
+      responses:
+        '200':
+          description: 按时间升序，过期返回空列表
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [locationHistory]
+                properties:
+                  historyExpiresAt: {type: string, format: date-time}
+                  locationHistory:
+                    type: array
+                    items:
+                      type: object
+                      required: [id, startedAt, endedAt, positions]
+                      properties:
+                        id: {type: string}
+                        startedAt: {type: string, format: date-time}
+                        endedAt: {type: string, format: date-time}
+                        positions:
+                          type: array
+                          items:
+                            $ref: '#/components/schemas/SharedPosition'
         default:
           $ref: '#/components/responses/Error'
 
@@ -623,7 +831,7 @@ paths:
       tags: [位置]
       summary: 提交一个定位样本
       description: |
-        live 在全场共享时段接收已加入者每 5 秒上报的位置，对本房间的活跃成员可见。
+        live 仅在共享轮次内接受已加入者约每 5 秒上报的位置，按 audienceRule 和 canViewLive 过滤，20 秒过期。
         background 在玩家未加入实时共享时接收其主动授权的每 30 秒回传，仅本人和主持人可见。两种模式都必须带 sampledAt。
         once 和 auto 要求主持人已发起共享请求，玩家使用 auto 前需另行同意。新版设置中，共享位置对本人和主持人可见，公开展示期间仅向活跃房间成员展示同意 scope=public 的玩家位置及主持人主动共享的位置。旧设置保留同队可见。
         penalty 仅在比赛进行中接受有活动区域限制且主动同意的玩家样本，必须带 sampledAt，样本时间不能在未来，也不能比服务端时间早超过 20 秒。
@@ -636,7 +844,15 @@ paths:
         $ref: '#/components/requestBodies/LocationSample'
       responses:
         '200':
-          $ref: '#/components/responses/Ok'
+          description: live 和 background 额外返回 accepted。false 表示本次样本未写入，前端不刷新成功时间。
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok]
+                properties:
+                  ok: {type: boolean}
+                  accepted: {type: boolean}
         default:
           $ref: '#/components/responses/Error'
 
@@ -768,6 +984,11 @@ paths:
 
 components:
   securitySchemes:
+    OwnerSignature:
+      type: apiKey
+      name: Authorization
+      in: header
+      description: GhostOwner 签名只用于赛报管理和签发主持凭证。服务器需预先绑定管理员 UUID 和 Ed25519 公钥。
     BearerAuth:
       type: http
       scheme: bearer
@@ -919,6 +1140,23 @@ components:
           default: 0
           description: 2 表示抓捕须提交照片。省略或使用 0 保持旧规则。
 
+        preset:
+          type: object
+          additionalProperties: false
+          required: [version, taskIds, locationMode]
+          properties:
+            version: {type: integer, enum: [1]}
+            taskIds:
+              type: array
+              maxItems: 52
+              uniqueItems: true
+              items: {type: string}
+            locationMode: {type: string, enum: ['off', manual, automatic, timetable]}
+            scheduleMinutes:
+              $ref: '#/components/schemas/ScheduleMinutes'
+            audienceRule: {type: string, enum: [all, reciprocal]}
+            retainLastPoint: {type: boolean, default: false}
+
     CreateRoomResponse:
       type: object
       required: [code]
@@ -990,6 +1228,10 @@ components:
           type: string
           format: date-time
           description: 适用时返回的游戏截止时间。
+        pausedAt:
+          type: string
+          format: date-time
+          description: 当前暂停开始时间。比赛暂停时，相对计时在此时冻结。
         remainingSeconds:
           type: integer
           minimum: 0
@@ -1013,6 +1255,21 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/Task'
+        supportsTaskWaves:
+          type: boolean
+          description: 服务端支持分批放题。旧版服务端可能省略。
+        planVersion:
+          type: string
+          description: 仅等待、进行或暂停时的主持人快照返回。原样用于下一次计划改动。玩家入场和准备状态的变化不会更新此版本。
+        planEvents:
+          type: array
+          description: 当前视角可见的未来事件，按比赛分钟升序排列。没有未来事件时返回空数组。
+          items:
+            $ref: '#/components/schemas/PlanEvent'
+        nextWave:
+          allOf:
+            - $ref: '#/components/schemas/TaskWave'
+          description: 兼容旧客户端的下一次放题提示。没有可见的待发任务时省略。
         announcements:
           type: array
           items:
@@ -1034,6 +1291,9 @@ components:
           description: 当前视角的正数持卡数量。
           items:
             $ref: '#/components/schemas/InventoryItem'
+        manualCardReview:
+          type: boolean
+          description: 服务端支持提交手动用卡审核。旧版服务端可能省略。
         playerSettings:
           type: array
           description: 主持人视角可见的玩家库存、已领取任务和被排除的任务。
@@ -1062,6 +1322,22 @@ components:
         publicLocationConsent:
           type: boolean
           description: 玩家是否同意在全场展示开启时公开其共享位置。
+        liveWindowId:
+          type: string
+          description: 当前共享轮次标识，换轮后改变。
+        canViewLive:
+          type: boolean
+          description: 当前查看者能否看到别人的公开点。互见模式需要有效的本轮公开点，已使用本轮免共享卡的入选者除外。
+        historyConsent:
+          type: boolean
+          description: 本人本轮是否额外允许按轮回看。下一轮恢复关闭。
+        locationHistoryCount:
+          type: integer
+          description: 仅主持人可见的已收轮记录数。无记录时省略。
+        historyExpiresAt:
+          type: string
+          format: date-time
+          description: 仅主持人可见。过期后坐标自动清理。
         liveAutoConsent:
           type: boolean
           description: 玩家是否同意两档自动共享。
@@ -1071,6 +1347,28 @@ components:
         liveLocationEligible:
           type: boolean
           description: 当前用户是否可以加入本次全场实时共享。自动私下回传不受此名单影响。
+        skipSharePending:
+          type: boolean
+          description: 本人已有待生效的免共享效果，将在下一次入选公开轮次时使用。
+        skipShareActive:
+          type: boolean
+          description: 本人当前轮次的免共享效果已生效。
+        stayUntil:
+          type: string
+          format: date-time
+          description: 仅受影响的玩家在限制生效期间收到。暂停时用 stayRemainingSeconds 显示剩余时间。
+        stayRemainingSeconds:
+          type: integer
+          minimum: 1
+          description: 本人暂不能领取和提交任务的剩余比赛秒数。暂停时保持冻结，限制结束后省略。
+        canEndAutomaticWindow:
+          type: boolean
+          description: 服务端允许主持人手动结束当前自动公开共享轮次。旧版服务端可能省略。
+        readyPlayerIds:
+          type: array
+          description: 等待开赛时已准备的活跃玩家 ID。开赛后省略。
+          items:
+            type: string
         connectedPlayerIds:
           type: array
           description: 仅主持人可见，已有实时连接的玩家 ID。
@@ -1145,6 +1443,12 @@ components:
           format: date-time
         durationMinutes:
           type: integer
+        releaseMinute:
+          type: integer
+          minimum: 1
+          maximum: 719
+          readOnly: true
+          description: 仅主持人的任务快照返回已配置的放题分钟。使用比赛计划设置或撤销放题。
         estimatedMinutes:
           type: integer
           minimum: 1
@@ -1157,8 +1461,148 @@ components:
           description: 主持人看到当前提示。已解锁玩家看到使用卡片时的提示内容。
         rewardCardId:
           type: string
+        teamOnce:
+          type: boolean
+          description: 开启时每支队伍只能提交一份待审或已通过的任务凭证。
+        teamTaken:
+          type: boolean
+          description: 当前队伍已有其他队员的待审或已通过凭证，占用本队提交名额。
         penalty:
           $ref: '#/components/schemas/ZoneRule'
+
+    PlanEdit:
+      type: object
+      additionalProperties: false
+      required: [kind, minute, expectedPlanVersion]
+      properties:
+        kind:
+          type: string
+          enum: [tasks, location, notice]
+        minute:
+          type: integer
+          minimum: 1
+          maximum: 719
+          description: 事件发生在开赛后的第几分钟。须尚未到达且严格早于整局结束。
+        previousMinute:
+          type: integer
+          minimum: 1
+          maximum: 719
+          description: 修改或删除时指定同类事件原来的分钟。新建时省略。
+        remove:
+          type: boolean
+          default: false
+          description: 删除事件时传 true，minute 须等于 previousMinute。删除放题事件解除关联任务的定时发布。
+        taskIds:
+          type: array
+          maxItems: 100
+          uniqueItems: true
+          description: 仅放题事件使用。关联的任务须未发布、未截止、未安排在其他时刻且无绝对截止时间。可以省略或留空作为占位提醒。
+          items:
+            type: string
+            minLength: 1
+        title:
+          type: string
+          maxLength: 60
+          description: 玩家可见的公开标题，不能换行或包含制表符。新建或修改定时提醒时须提供非空标题。
+        note:
+          type: string
+          maxLength: 400
+          description: 主持人备注。仅在开启 showNote 后向玩家展示。
+        showNote:
+          type: boolean
+          default: false
+          description: 向玩家展示备注。定时提醒或空放题事件到点时一并发布该备注。
+        showDetails:
+          type: boolean
+          default: false
+          description: 仅包含任务的放题事件可开启，向拥有这些任务资格的玩家预告题面与奖励。
+        expectedPlanVersion:
+          type: string
+          minLength: 1
+          description: 主持人最近一次快照的 planVersion。冲突后先读取新快照，再确认操作。
+
+    PlanEvent:
+      type: object
+      required: [kind, minute, inSeconds]
+      properties:
+        kind:
+          type: string
+          enum: [tasks, location, notice]
+        minute:
+          type: integer
+          minimum: 1
+          maximum: 719
+        inSeconds:
+          type: integer
+          minimum: 1
+          description: 距离事件开始的比赛秒数，向上取整。暂停时保持冻结。
+        startsAt:
+          type: string
+          format: date-time
+          description: 仅比赛进行中返回的预计开始时间。恢复比赛后重新计算。
+        title:
+          type: string
+          description: 配置的公开标题。
+        note:
+          type: string
+          description: 主持人可见。仅开启 showNote 的事件向玩家返回备注。
+        taskCount:
+          type: integer
+          minimum: 1
+          description: 当前视角可见的待发任务数量，零时省略。玩家看不到被排除的任务。
+        details:
+          type: array
+          description: 开启 showDetails 后返回当前视角可见的待发任务预告。
+          items:
+            $ref: '#/components/schemas/PlanTaskPreview'
+        showNote:
+          type: boolean
+          description: 仅主持人可见，标识备注是否向玩家公开。
+        showDetails:
+          type: boolean
+          description: 仅主持人可见，标识任务预告是否公开。
+
+    PlanTaskPreview:
+      type: object
+      additionalProperties: false
+      required: [title, category, prompt, points]
+      properties:
+        title:
+          type: string
+        category:
+          type: string
+        prompt:
+          type: string
+        points:
+          type: integer
+          minimum: 0
+        estimatedMinutes:
+          type: integer
+          minimum: 1
+          maximum: 180
+        durationMinutes:
+          type: integer
+          minimum: 1
+          maximum: 720
+        rewardCardTitle:
+          type: string
+        teamOnce:
+          type: boolean
+
+    TaskWave:
+      type: object
+      required: [minute, count, inSeconds]
+      properties:
+        minute:
+          type: integer
+          minimum: 1
+          maximum: 719
+        count:
+          type: integer
+          minimum: 1
+        inSeconds:
+          type: integer
+          minimum: 1
 
     Announcement:
       type: object
@@ -1314,6 +1758,10 @@ components:
       type: object
       additionalProperties: false
       properties:
+        expectedPlanVersion:
+          type: string
+          writeOnly: true
+          description: 编辑已有任务时可附上打开编辑器时的计划版本。版本变化返回 409，避免覆盖刚生效的放题。
         id:
           type: string
           description: 省略时分配新任务 ID。新建任务需填写 title 和 prompt。
@@ -1361,6 +1809,9 @@ components:
           type: string
           maxLength: 400
           description: 提示正文。空字符串清除，省略保留。
+        teamOnce:
+          type: boolean
+          description: 开启时每队限交一份，不能配置个人区域惩罚。已有待审或通过凭证时不可更改。省略保留。
 
     MarketplaceCardConfig:
       type: object
@@ -1386,8 +1837,8 @@ components:
           enum: [available, waitlist, blocked]
         effect:
           type: string
-          enum: ["", taskHint]
-          description: taskHint 表示任务提示卡。空字符串取消效果，省略保留。
+          enum: ["", taskHint, skipShare, bonus3, stay3]
+          description: taskHint 解锁任务提示，skipShare 免除一轮公开共享，bonus3 奖励 3 分，stay3 暂停对方领取和提交任务 3 分钟。没有效果的卡片可申请人工审核，编辑时省略此字段则保留原设置。
 
     MarketplaceCard:
       allOf:
@@ -1487,24 +1938,27 @@ components:
           type: string
         kind:
           type: string
-          enum: [task, capture, purchase]
+          enum: [task, capture, purchase, redeem]
         action:
           type: string
           enum: [draft, submit, delete]
         taskId:
           type: string
+          description: 用卡审核时省略。
         targetId:
           type: string
+          description: 用卡审核时省略。
         cardId:
           type: string
+          description: 手动用卡时必填。修改或删除已有用卡申请时沿用原卡片 ID。
         answer:
           type: string
           maxLength: 1000
-          description: 省略时保留旧值。空字符串清除文字。
+          description: 任务凭证或手动用卡的可选说明。省略时保留旧值，空字符串清除文字。提交任务时要求非空。
         photo:
           allOf:
             - $ref: '#/components/schemas/EvidencePhoto'
-          description: 省略时保留旧值。空字符串清除照片。
+          description: 省略时保留旧值，空字符串清除照片。手动用卡时省略。
 
     ReviewDecision:
       type: object
@@ -1530,7 +1984,7 @@ components:
           type: string
         kind:
           type: string
-          enum: [task, capture, purchase, score, change]
+          enum: [task, capture, purchase, redeem, score, change]
         status:
           type: string
           enum: [draft, pending, approved, rejected, confirmed, closed]
@@ -1587,11 +2041,22 @@ components:
       minimum: -180
       maximum: 180
 
+    ScheduleMinutes:
+      type: array
+      maxItems: 719
+      uniqueItems: true
+      description: 从开赛计的分钟数，严格递增且小于总时长。时刻表模式必填且非空，其他模式为空。暂停不计入用时。
+      items: {type: integer, minimum: 1, maximum: 719}
+
     LocationSettings:
       type: object
       additionalProperties: false
       required: [enabled, intervalMinutes]
       properties:
+        expectedPlanVersion:
+          type: string
+          writeOnly: true
+          description: 设置窗口打开时的计划版本。提供时服务端拒绝覆盖较新的时刻表。
         enabled:
           type: boolean
         intervalMinutes:
@@ -1600,8 +2065,14 @@ components:
           maximum: 60
         publicationMode:
           type: string
-          enum: [manual, automatic]
-          description: 手动由主持人开始与结束全场展示，自动在比赛进行或暂停期间开启展示。旧设置可能省略此项。
+          enum: [manual, automatic, rounds, timetable]
+          description: timetable 按比赛用时开启，主持人手动收轮。旧 rounds 每轮一分钟。暂停关闭当前共享。
+        sharingDisabled: {type: boolean, description: 禁止公开和私下位置回传，区域核验独立}
+        scheduleMinutes:
+          $ref: '#/components/schemas/ScheduleMinutes'
+        nextInSeconds: {type: integer, minimum: 0, readOnly: true, description: 未开启时到下个时刻的剩余秒数}
+        audienceRule: {type: string, enum: [all, reciprocal], description: 开赛后锁定观看规则}
+        retainLastPoint: {type: boolean, description: 开赛后锁定的回看开关，每位玩家每轮还需主动同意}
         publicActive:
           type: boolean
           description: 手动模式下设置全场展示，读取房间时返回实际展示状态。
@@ -1640,12 +2111,15 @@ components:
           type: string
           enum: [auto, public, penalty, liveAuto, liveJoin, liveStop]
           default: auto
+        windowId: {type: string, description: liveJoin 请求带当前 liveWindowId}
+        historyConsent: {type: boolean, description: 仅 liveJoin 且 enabled 为真可选择本轮留存，false 清除本轮待留存的点}
 
     LocationSampleRequest:
       type: object
       additionalProperties: false
       required: [mode, latitude, longitude, accuracy]
       properties:
+        windowId: {type: string, description: 新版 live 样本带采样时的轮次，时刻表模式必填}
         mode:
           type: string
           enum: [once, auto, penalty, live, background]

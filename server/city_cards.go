@@ -105,6 +105,7 @@ func (g *room) cityNotices(s *snapshot, viewer player, now time.Time) {
 			s.SkipShareActive = g.SkipWindow[p.ID]
 			if end := g.StayUntil[p.ID]; end.After(now) {
 				s.StayUntil = &end
+				s.StayRemainingSeconds = int((end.Sub(now) + time.Second - 1) / time.Second)
 			}
 		}
 		if stamp := g.SkipNext[p.ID]; !stamp.IsZero() {
@@ -114,7 +115,11 @@ func (g *room) cityNotices(s *snapshot, viewer player, now time.Time) {
 			add("skip", "本轮免共享，不展示位置。", *g.LiveWindowSince)
 		}
 		if end := g.StayUntil[p.ID]; end.After(now) {
-			add("stay", "原地滞留至北京时间 "+end.UTC().Add(8*time.Hour).Format("15:04:05")+"，暂不能接交任务。可随时移动到安全处。", end.Add(-3*time.Minute))
+			message := "原地滞留至北京时间 " + end.UTC().Add(8*time.Hour).Format("15:04:05")
+			if g.Status == paused {
+				message = fmt.Sprintf("滞留计时已暂停，恢复后剩余 %d 秒", (end.Sub(now)+time.Second-1)/time.Second)
+			}
+			add("stay", message+"，暂不能接交任务。可随时移动到安全处。", end.Add(-3*time.Minute))
 		}
 	}
 }

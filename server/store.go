@@ -17,7 +17,8 @@ var schemaSQL string
 
 type store struct {
 	pool     *pgxpool.Pool
-	onChange func(code string, revision int)
+	onChange func(code string, revision int, privatePlayer string)
+	onLive   func(code string, revision int)
 }
 
 type evidenceSummary struct {
@@ -63,25 +64,30 @@ func (s *store) withRoom(
 	if err := json.Unmarshal(encoded, &g); err != nil {
 		return nil, err
 	}
+	if g.Code != code || (g.Status == active && g.Deadline == nil) {
+		return nil, errors.New("invalid stored match state")
+	}
 	// Read the wall clock once the row lock is held. A delayed request cannot extend play.
 	var now time.Time
 	if err := tx.QueryRow(ctx, "SELECT clock_timestamp()").Scan(&now); err != nil {
 		return nil, err
 	}
 	now = now.UTC()
+	previousStatus := g.Status
 	advanced := g.advance(now)
 	if advanced {
-		if err := saveRoom(ctx, tx, &g); err != nil {
+		if err := saveRoom(ctx, tx, &g, now, previousStatus); err != nil {
 			return nil, err
 		}
 	}
+	previousStatus = g.Status
 	value, changed, err := visit(tx, &g, now)
 	var visibleError *apiError
 	if err != nil && !errors.As(err, &visibleError) {
 		return nil, err
 	}
 	if err == nil && changed {
-		if saveErr := saveRoom(ctx, tx, &g); saveErr != nil {
+		if saveErr := saveRoom(ctx, tx, &g, now, previousStatus); saveErr != nil {
 			return nil, saveErr
 		}
 	}
@@ -89,19 +95,47 @@ func (s *store) withRoom(
 		return nil, commitErr
 	}
 	if advanced || (err == nil && changed) {
-		s.onChange(code, g.Revision)
+		// A simultaneous game transition must reach every player.
+		privatePlayer := ""
+		if !advanced {
+			privatePlayer = g.privateUpdate
+		}
+		if !advanced && g.liveUpdate && s.onLive != nil {
+			s.onLive(code, g.Revision)
+		} else {
+			s.onChange(code, g.Revision, privatePlayer)
+		}
 	}
 	return value, err
 }
 
-func saveRoom(ctx context.Context, tx pgx.Tx, g *room) error {
+func saveRoom(ctx context.Context, tx pgx.Tx, g *room, now time.Time, previousStatus string) error {
 	g.Revision++
-	if g.Status == ended {
+	if g.Status == ended && previousStatus != ended {
+		finished := now
+		if previousStatus == active && g.finishedAt != nil {
+			finished = *g.finishedAt
+		}
+		if err := archiveMatch(ctx, tx, g, finished); err != nil {
+			return err
+		}
+		g.sealHistory(now)
 		g.closeTaskAndPurchaseReviews()
 		g.clearLocationData()
 		if _, err := tx.Exec(ctx, "DELETE FROM task_evidence WHERE room_code=$1", g.Code); err != nil {
 			return err
 		}
+	}
+	if err := saveLocationRounds(ctx, tx, g); err != nil {
+		return err
+	}
+	if g.deleteHistory || (g.HistoryExpiresAt != nil && !now.Before(*g.HistoryExpiresAt)) {
+		if _, err := tx.Exec(ctx, "DELETE FROM location_rounds WHERE room_code=$1", g.Code); err != nil {
+			return err
+		}
+		g.HistoryExpiresAt = nil
+		g.LocationHistoryCount = 0
+		g.deleteHistory = false
 	}
 	return persistRoom(ctx, tx, g)
 }
@@ -238,19 +272,34 @@ func remember(ctx context.Context, tx pgx.Tx, scope, actor string, key requestKe
 }
 
 func (s *store) checkDeadlines(ctx context.Context) error {
-	rows, err := s.pool.Query(ctx, "SELECT code FROM rooms WHERE deadline <= clock_timestamp() ORDER BY deadline LIMIT 64")
+	// A broken room must not starve healthy rooms or keep location history
+	// past its expiry. The JSON contains the authoritative clock; deadline is
+	// only the next wake-up for the worker.
+	rows, err := s.pool.Query(ctx, "SELECT code, deadline FROM rooms WHERE deadline <= clock_timestamp() ORDER BY deadline,code LIMIT 64 FOR UPDATE SKIP LOCKED")
 	if err != nil {
 		return err
 	}
-	codes, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	type due struct {
+		Code     string
+		Deadline time.Time
+	}
+	items, err := pgx.CollectRows(rows, pgx.RowToStructByPos[due])
 	if err != nil {
 		return err
 	}
-	for _, code := range codes {
-		_, err := s.withRoom(ctx, code, func(pgx.Tx, *room, time.Time) (any, bool, error) { return nil, false, nil })
+	var firstError error
+	for _, item := range items {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		_, err := s.withRoom(ctx, item.Code, func(pgx.Tx, *room, time.Time) (any, bool, error) { return nil, false, nil })
 		if err != nil {
-			return err
+			if firstError == nil {
+				firstError = err
+			}
+			// Only defer the exact failed wake-up, never a concurrent edit.
+			_, _ = s.pool.Exec(ctx, "UPDATE rooms SET deadline=clock_timestamp()+interval '5 seconds' WHERE code=$1 AND deadline=$2", item.Code, item.Deadline)
 		}
 	}
-	return nil
+	return firstError
 }

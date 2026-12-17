@@ -23,6 +23,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
@@ -32,6 +33,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -49,6 +51,10 @@ import java.time.Instant
 
 private enum class TaskFilter(val label: String) { ACTIVE("可参加"), MINE("我的"), DUE("即将截止"), ALL("全部") }
 
+internal fun Room.taskReward(task: GameTask): String = task.rewardCardId?.let { id ->
+    cards.firstOrNull { it.id == id }?.let { "卡片 · ${it.title}" } ?: "卡片"
+} ?: "${task.points} 分"
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun TasksTab(modifier: Modifier, room: Room, state: PlayerState, model: PlayerModel, targetId: String?) {
@@ -57,22 +63,23 @@ internal fun TasksTab(modifier: Modifier, room: Room, state: PlayerState, model:
     val recent = state.localDrafts.mapNotNull(ReviewDraft::taskId).toSet()
     val reviews = room.reviews.filter { it.kind == "task" }.groupBy(Review::taskId)
     val published = room.tasks.filter(GameTask::published)
-    val cutoff = room.serverNow.plusSeconds(300)
+    val now = room.playingTime(roomElapsedMillis(room.phase, state.roomReceivedAt))
+    val cutoff = now.plusSeconds(300)
     val tasks = published.filter { task ->
         val relevant = when (filter) {
-            TaskFilter.ACTIVE -> task.eligible && !task.expired
+            TaskFilter.ACTIVE -> task.eligible && !task.teamTaken && !room.taskExpired(task, now)
             TaskFilter.MINE -> task.claimed || task.id in recent || reviews.containsKey(task.id)
-            TaskFilter.DUE -> task.eligible && !task.expired &&
-                task.endsAt?.let { it > room.serverNow && it <= cutoff } == true &&
+            TaskFilter.DUE -> task.eligible && !task.teamTaken && !room.taskExpired(task, now) &&
+                task.endsAt?.let { it > now && it <= cutoff } == true &&
                 reviews[task.id].orEmpty().none { it.status in setOf("approved", "pending") }
             TaskFilter.ALL -> true
         }
         val query = search.trim()
         relevant && (query.isEmpty() || (listOf(task.title, task.category, task.prompt) + task.tags)
             .any { it.contains(query, ignoreCase = true) })
-    }.sortedWith(compareBy<GameTask>({ it.expired }, { !it.eligible }, { it.endsAt ?: Instant.MAX }))
-    val canPlay = room.viewerCanPlay() && !room.isStayRestricted() && state.syncProblem == null
-    val hintCard = room.taskHintCards().firstOrNull()
+    }.sortedWith(compareBy<GameTask>({ room.taskExpired(it, now) }, { !it.eligible }, { it.endsAt ?: Instant.MAX }))
+    val canPlay = room.viewerCanPlay() && !room.isStayRestricted(now) && state.syncProblem == null
+    val hintCards = room.taskHintCards()
     val listState = rememberLazyListState()
     LaunchedEffect(targetId) {
         if (targetId != null) {
@@ -99,7 +106,7 @@ internal fun TasksTab(modifier: Modifier, room: Room, state: PlayerState, model:
         }
         item {
             CommonFeedback(state)
-            if (room.isStayRestricted()) Text("滞留期间可编辑草稿，结束后可领取和送审。")
+            if (room.isStayRestricted(now)) Text("滞留期间可编辑草稿，结束后可领取和送审。")
         }
         if (tasks.isEmpty()) item {
             EmptyText(when {
@@ -111,10 +118,9 @@ internal fun TasksTab(modifier: Modifier, room: Room, state: PlayerState, model:
             })
         }
         items(tasks, key = { it.id }) { task ->
-            val review = reviews[task.id].orEmpty()
-                .minByOrNull { listOf("approved", "pending", "draft", "rejected").indexOf(it.status).let { rank -> if (rank < 0) 9 else rank } }
+            val review = reviews[task.id].orEmpty().preferredTaskReview()
+            val expired = room.taskExpired(task, now)
             val due = task.endsAt?.let(MatchTime::format)
-            val reward = task.rewardCardId?.let { id -> room.cards.firstOrNull { it.id == id }?.title ?: "卡片" }
             GameCard {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.Top) {
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
@@ -122,33 +128,38 @@ internal fun TasksTab(modifier: Modifier, room: Room, state: PlayerState, model:
                         if (classification.isNotBlank()) Text(classification, color = QuietInk, style = MaterialTheme.typography.labelMedium)
                         Text(task.title, style = MaterialTheme.typography.titleMedium)
                     }
-                    Tag("${task.points} 分")
+                    Tag(room.taskReward(task))
                 }
                 if (task.teamOnce) Text(if (task.teamTaken) "队友已送审或完成本题。" else "每队限一份通过的答案。", color = QuietInk)
                 Text(task.prompt, style = MaterialTheme.typography.bodyLarge)
                 task.estimatedMinutes?.let { Text("预计 $it 分钟", color = QuietInk, style = MaterialTheme.typography.bodyMedium) }
-                if (due != null) Text(if (task.expired) "已于 $due 结束" else "$due 截止",
-                    color = if (task.expired) QuietInk else Ink, style = MaterialTheme.typography.bodyMedium)
-                if (reward != null) Text("卡片奖励 · $reward", color = QuietInk, style = MaterialTheme.typography.bodyMedium)
+                if (due != null) Text(if (expired) "$due 截止 · 已结束" else "$due 截止",
+                    color = if (expired) QuietInk else Ink, style = MaterialTheme.typography.bodyMedium)
                 if (task.hint != null) {
                     TaskHint(task.hint)
-                } else if (room.canUnlockTaskHint(task)) {
-                    if (hintCard == null) {
+                } else if (room.canUnlockTaskHint(task, now)) {
+                    if (hintCards.isEmpty()) {
                         Text("可用提示卡解锁提示。请在「卡片」查看提示卡。", color = QuietInk, style = MaterialTheme.typography.bodyMedium)
                     } else {
-                        UnlockTaskHint(task, hintCard, canPlay && state.busy == null, model::unlockTaskHint)
+                        UnlockTaskHint(task, hintCards, canPlay && state.busy == null, model::unlockTaskHint)
                     }
                 }
                 review?.let { ReviewStatus(it.status) }
-                if (task.id in recent) Tag("有本机草稿")
+                if (task.id in recent && !(expired && review?.status == "pending")) Tag("有本机草稿")
                 when {
-                    !task.claimed && task.eligible && !task.expired && canPlay ->
+                    expired && review?.status == "pending" ->
+                        SecondaryAction("查看截止前提交的凭证", { model.openReview(review) }, Modifier.fillMaxWidth(), enabled = state.busy == null)
+                    review?.status == "pending" ->
+                        SecondaryAction("修改待审凭证", { model.openReview(review) }, Modifier.fillMaxWidth(), enabled = state.busy == null)
+                    review?.status == "approved" ->
+                        SecondaryAction("查看审核", { model.openReview(review) }, Modifier.fillMaxWidth(), enabled = state.busy == null)
+                    !task.claimed && task.eligible && !task.teamTaken && !expired && canPlay ->
                         SecondaryAction("领取任务", { model.claim(task) }, Modifier.fillMaxWidth(), enabled = state.busy == null)
                     task.id in recent -> PrimaryAction("继续草稿", { model.editTask(task.id) },
                         Modifier.fillMaxWidth(), enabled = state.busy == null)
-                    task.expired && due == null -> Tag("已截止", CanvasWhite, QuietInk)
-                    task.expired && review == null -> Unit
-                    !task.eligible -> Tag(if (task.teamTaken) "队友已提交" else "未分配给你", CanvasWhite, QuietInk)
+                    expired && due == null -> Tag("已截止", CanvasWhite, QuietInk)
+                    expired && review == null -> Unit
+                    !task.eligible || task.teamTaken -> Tag(if (task.teamTaken) "队友已提交" else "未分配给你", CanvasWhite, QuietInk)
                     review != null -> SecondaryAction("查看审核", { model.openReview(review) }, Modifier.fillMaxWidth(), enabled = state.busy == null)
                     task.claimed && room.phase in setOf(Phase.ACTIVE, Phase.PAUSED) ->
                         PrimaryAction("填写凭证", { model.editTask(task.id) }, Modifier.fillMaxWidth(), enabled = state.busy == null)
@@ -168,15 +179,27 @@ private fun TaskHint(hint: String) {
 }
 
 @Composable
-private fun UnlockTaskHint(task: GameTask, card: MarketCard, enabled: Boolean, unlock: (String, String) -> Unit) {
-    var confirm by rememberSaveable(task.id, card.id) { mutableStateOf(false) }
+private fun UnlockTaskHint(task: GameTask, cards: List<MarketCard>, enabled: Boolean, unlock: (String, String) -> Unit) {
+    var choosing by rememberSaveable(task.id) { mutableStateOf(false) }
+    var selectedId by rememberSaveable(task.id) { mutableStateOf<String?>(null) }
     LaunchedEffect(enabled) {
-        if (!enabled) confirm = false
+        if (!enabled) { choosing = false; selectedId = null }
     }
-    SecondaryAction("使用提示卡", { confirm = true }, Modifier.fillMaxWidth(), enabled = enabled)
-    if (confirm && enabled) {
-        ConfirmDialog("解锁任务提示？", "消耗 1 张「${card.title}」，解锁「${task.title}」的提示。", "确认使用", { confirm = false }) {
-            confirm = false
+    SecondaryAction("使用提示卡", {
+        if (cards.size == 1) selectedId = cards.single().id else choosing = true
+    }, Modifier.fillMaxWidth(), enabled = enabled)
+    if (choosing && enabled) {
+        AlertDialog(onDismissRequest = { choosing = false }, title = { Text("选择提示卡") }, text = {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                cards.forEach { card ->
+                    TextButton(onClick = { selectedId = card.id; choosing = false }) { Text(card.title) }
+                }
+            }
+        }, confirmButton = { TextButton(onClick = { choosing = false }) { Text("取消") } })
+    }
+    cards.firstOrNull { it.id == selectedId && enabled }?.let { card ->
+        ConfirmDialog("解锁任务提示？", "消耗 1 张「${card.title}」，解锁「${task.title}」的提示。", "确认使用", { selectedId = null }) {
+            selectedId = null
             unlock(task.id, card.id)
         }
     }
@@ -204,7 +227,7 @@ internal fun ReviewCenter(modifier: Modifier, room: Room, state: PlayerState, mo
         item { CommonFeedback(state) }
         if (showDrafts && state.localDrafts.isNotEmpty()) item { LocalDraftCards(state, model) }
         if (entries.isEmpty() && (!showDrafts || state.localDrafts.isEmpty())) {
-            item { EmptyText(if (showDrafts) "暂无草稿。" else "任务、抓捕与购买申请的审核进度会显示在这里。") }
+            item { EmptyText(if (showDrafts) "暂无草稿。" else "任务、抓捕、购买和用卡申请的审核进度会显示在这里。") }
         }
         items(entries, key = Review::id) { review ->
             GameCard {
@@ -221,8 +244,8 @@ internal fun ReviewCenter(modifier: Modifier, room: Room, state: PlayerState, mo
                 if (showDrafts) {
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                         PrimaryAction("编辑草稿", { model.openReview(review) }, Modifier.weight(1f), enabled = state.busy == null)
-                        SecondaryAction("删除", { deleteId = review.id }, enabled = state.busy == null &&
-                            room.phase in setOf(Phase.WAITING, Phase.ACTIVE, Phase.PAUSED))
+                        SecondaryAction("删除", { deleteId = review.id }, enabled = state.busy == null && state.syncProblem == null &&
+                            (room.phase in setOf(Phase.ACTIVE, Phase.PAUSED) || room.phase == Phase.WAITING && review.kind != "redeem"))
                     }
                 } else {
                     SecondaryAction("查看详情", { model.openReview(review) }, Modifier.fillMaxWidth(), enabled = state.busy == null)
@@ -262,11 +285,17 @@ internal fun LocalDraftCards(state: PlayerState, model: PlayerModel) {
 }
 
 @Composable
-internal fun ReviewEditor(room: Room?, state: PlayerState, editor: ReviewEditorState, model: PlayerModel) {
+internal fun ReviewEditor(room: Room?, state: PlayerState, openedEditor: ReviewEditorState, model: PlayerModel) {
     val busy = state.busy != null
-    val editable = (editor.status == null || editor.status in EDITABLE_REVIEW_STATUSES) &&
-        editor.kind in setOf("task", "capture", "purchase") &&
-        (room == null || room.phase in setOf(Phase.WAITING, Phase.ACTIVE, Phase.PAUSED))
+    val elapsed = roomElapsedMillis(room?.phase, state.roomReceivedAt)
+    val now = room?.playingTime(elapsed)
+    val expiredPending = openedEditor.isExpiredPendingTask(room, now)
+    val editor = if (expiredPending && openedEditor.dirty) {
+        room?.reviews?.firstOrNull { it.id == openedEditor.id }?.let {
+            it.editor().copy(photoLoading = false)
+        } ?: openedEditor
+    } else openedEditor
+    val editable = editor.canEdit(room, now)
     val photoPicker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
         if (uri != null) model.setPhoto(uri)
     }
@@ -297,6 +326,15 @@ internal fun ReviewEditor(room: Room?, state: PlayerState, editor: ReviewEditorS
             GameCard {
                 Text(editor.title, style = MaterialTheme.typography.headlineMedium)
                 editor.status?.let { ReviewStatus(it) }
+                if (expiredPending) Text("任务已截止。凭证已送审，等待主持人审核。")
+                if (editor.kind == "redeem") {
+                    Text(when (editor.status) {
+                        "approved" -> "主持人已通过，消耗 1 张卡。"
+                        "pending" -> "等待主持人审核，通过后扣除 1 张。"
+                        "rejected" -> "主持人未通过，可修改后再申请。"
+                        else -> "申请由主持人核验，通过后扣除 1 张。"
+                    }, color = QuietInk, style = MaterialTheme.typography.bodyMedium)
+                }
                 room?.tasks?.firstOrNull { it.id == editor.taskId }?.let { task ->
                     Text(task.prompt)
                     task.hint?.let { TaskHint(it) }
@@ -315,7 +353,13 @@ internal fun ReviewEditor(room: Room?, state: PlayerState, editor: ReviewEditorS
                 }
             }
             CommonFeedback(state)
-            if (editor.kind in setOf("task", "capture")) {
+            if (editor.kind == "redeem") {
+                if (editable) {
+                    OutlinedTextField(editor.answer, model::setAnswer, Modifier.fillMaxWidth(), enabled = !busy,
+                        label = { Text("使用说明（可选）") }, minLines = 2, maxLines = 6, shape = ButtonShape,
+                        supportingText = { Text("${editor.answer.unicodeLength()} / 1000") })
+                } else if (editor.answer.isNotBlank()) GameCard { Text(editor.answer) }
+            } else if (editor.kind in setOf("task", "capture")) {
                 GameCard {
                     if (editor.kind == "capture") {
                         val allEligible = room?.players.orEmpty().filter { it.active && it.role == Role.HUMAN }
@@ -360,7 +404,7 @@ internal fun ReviewEditor(room: Room?, state: PlayerState, editor: ReviewEditorS
             }
             if (editable) {
                 val online = room != null && state.syncProblem == null
-                val canSubmit = room != null && editor.canSubmit(room)
+                val canSubmit = room != null && now != null && editor.canSubmit(room, now)
                 if (editor.dirty) {
                     Text("改动已保存到本机。", color = QuietInk, style = MaterialTheme.typography.bodyMedium)
                 }
@@ -368,25 +412,43 @@ internal fun ReviewEditor(room: Room?, state: PlayerState, editor: ReviewEditorS
                     Feedback("恢复连接后，手动提交审核或同步草稿。", error = false)
                     SecondaryAction("重试连接", model::refresh, Modifier.fillMaxWidth(), enabled = !busy)
                 }
-                if (canSubmit || editor.status != "pending") {
+                if (canSubmit || editor.status != "pending" || editor.dirty && editor.kind != "purchase") {
+                    val submitLabel = when {
+                        editor.status == "pending" -> "保存修改并送审"
+                        editor.kind == "redeem" -> "提交用卡申请"
+                        else -> "提交审核"
+                    }
                     PrimaryAction(
-                        state.busy ?: "提交审核", { model.saveReview(submit = true) }, Modifier.fillMaxWidth(),
+                        state.busy ?: submitLabel, { model.saveReview(submit = true) }, Modifier.fillMaxWidth(),
                         enabled = canSubmit && online && !editor.photoLoading, busy = busy
                     )
                     if (online && !canSubmit) {
                         val detail = when {
                             room?.phase != Phase.ACTIVE -> "比赛进行中可以提交。"
                             editor.kind == "capture" -> "提交前请选择仍在比赛的人队玩家，并保存凭证照片。"
-                            editor.kind == "task" -> "提交前请领取可参加的任务，并保存文字凭证。"
+                            editor.kind == "task" && now != null && room?.isStayRestricted(now) == true -> "滞留结束后可以送审。"
+                            editor.kind == "task" -> "提交前请领取可参加的任务，并填写文字凭证。"
+                            editor.kind == "redeem" -> "请确认仍持有卡片，且没有其他待审用卡申请。"
                             else -> "请检查卡片状态和个人积分。"
                         }
                         Text(detail, color = QuietInk, style = MaterialTheme.typography.bodyMedium)
                     }
                 }
-                if (editor.dirty || editor.status in setOf("pending", "rejected")) {
+                if (editor.dirty || editor.status in setOf("pending", "rejected") || editor.kind == "redeem" && editor.id == null) {
                     val label = if (editor.status == "pending") "撤回审核并同步草稿" else "将草稿同步到房间"
                     SecondaryAction(label, { model.saveReview(submit = false) }, Modifier.fillMaxWidth(),
                         enabled = online && !busy && !editor.photoLoading)
+                }
+            }
+            if (editor.kind == "redeem" && editor.status == "draft" && room?.phase in setOf(Phase.ACTIVE, Phase.PAUSED)) {
+                var deleting by rememberSaveable(editor.id) { mutableStateOf(false) }
+                val draft = room?.reviews?.firstOrNull { it.id == editor.id && it.status == "draft" }
+                if (draft != null) {
+                    SecondaryAction("删除草稿", { deleting = true }, Modifier.fillMaxWidth(), enabled = state.syncProblem == null && !busy)
+                    if (deleting) ConfirmDialog("删除这份草稿？", editor.title, "删除", { deleting = false }) {
+                        deleting = false
+                        model.deleteDraft(draft)
+                    }
                 }
             }
         }
@@ -451,6 +513,7 @@ private fun String.reviewKindLabel(): String = when (this) {
     "task" -> "任务凭证"
     "capture" -> "抓捕报告"
     "purchase" -> "购买申请"
+    "redeem" -> "用卡申请"
     "score" -> "计分记录"
     else -> "审核详情"
 }

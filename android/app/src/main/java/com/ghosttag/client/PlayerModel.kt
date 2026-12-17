@@ -9,6 +9,7 @@ import androidx.lifecycle.viewModelScope
 import androidx.core.content.FileProvider
 import java.io.IOException
 import java.time.Duration
+import java.time.Instant
 import java.util.Locale
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
@@ -182,15 +183,17 @@ internal class PlayerModel(application: Application) : AndroidViewModel(applicat
         }
     }
 
-    fun claim(task: GameTask) {
+    fun claim(task: GameTask, openEditor: Boolean = false) {
         val current = state.value
         val session = current.session ?: return
         val room = current.room ?: return
-        if (!room.viewerCanPlay() || room.isStayRestricted() || current.syncProblem != null ||
-            room.tasks.none { it.id == task.id && it.published && it.eligible && !it.expired && !it.claimed }) return
+        val now = current.playingTime(room)
+        if (!room.viewerCanPlay() || room.isStayRestricted(now) || current.syncProblem != null ||
+            room.tasks.none { it.id == task.id && it.published && it.eligible && !it.teamTaken && !room.taskExpired(it, now) && !it.claimed }) return
         action("正在领取…") {
             mutate(session, listOf("tasks", task.id, "claim"), JSONObject(), synchronize = true)
             mutableState.update { it.copy(success = "已领取任务") }
+            if (openEditor) editTask(task.id)
         }
     }
 
@@ -199,7 +202,7 @@ internal class PlayerModel(application: Application) : AndroidViewModel(applicat
         val session = current.session ?: return
         val room = current.room ?: return
         val task = room.tasks.firstOrNull { it.id == taskId } ?: return
-        if (current.syncProblem != null || !room.canUnlockTaskHint(task) ||
+        if (current.syncProblem != null || !room.canUnlockTaskHint(task, current.playingTime(room)) ||
             room.taskHintCards().none { it.id == cardId }) return
         action("正在解锁提示…") {
             mutate(session, listOf("v2", "tasks", taskId, "hint"), JSONObject().put("cardId", cardId), synchronize = true)
@@ -212,14 +215,12 @@ internal class PlayerModel(application: Application) : AndroidViewModel(applicat
         val room = current.room ?: return
         val task = room.tasks.firstOrNull { it.id == taskId } ?: return
         if (room.phase == Phase.ENDED) return
-        val prior = room.reviews.firstOrNull {
-            it.kind == "task" && it.taskId == task.id && it.status in EDITABLE_REVIEW_STATUSES
-        }
+        val prior = room.taskReviews(task.id).preferredTaskReview()
         val saved = drafts.get(session, "task:$taskId")
-        if (saved != null) {
-            openLocalDraft(saved)
-        } else if (prior != null) {
+        if (prior != null) {
             openReview(prior)
+        } else if (saved != null) {
+            openLocalDraft(saved)
         } else {
             val legacyText = store.draft(session, taskId)
             val editor = ReviewEditorState("task", task.title, taskId = task.id, answer = legacyText, dirty = legacyText.isNotEmpty())
@@ -232,19 +233,30 @@ internal class PlayerModel(application: Application) : AndroidViewModel(applicat
     }
 
     fun openReview(review: Review) {
-        val session = state.value.session ?: return
-        val editor = ReviewEditorState(
-            kind = review.kind, title = review.title, id = review.id, status = review.status,
-            taskId = review.taskId, targetId = review.targetId, cardId = review.cardId, note = review.note,
-            answer = review.answer.orEmpty(), hasSavedPhoto = review.hasPhoto, photoLoading = review.hasPhoto
-        )
+        val current = state.value
+        val session = current.session ?: return
+        val editor = review.editor()
         val local = editor.draftKey?.let { drafts.get(session, it) }
-        if (local != null && review.status in EDITABLE_REVIEW_STATUSES) {
+        if (local != null && (local.id == null || local.id == review.id) && editor.canEdit(current.room, current.room?.let(current::playingTime))) {
             openLocalDraft(local)
             return
         }
         showEditor(editor)
         if (review.hasPhoto) loadPreview(review.id)
+    }
+
+    fun requestCardUse(card: MarketCard) {
+        val current = state.value
+        val session = current.session ?: return
+        val room = current.room ?: return
+        if (!room.canRequestCardUse(card.id)) return
+        val prior = room.redeemReviews(card.id).filter { it.status in EDITABLE_REVIEW_STATUSES }.preferredTaskReview()
+        val local = drafts.get(session, "redeem:${card.id}")
+        when {
+            prior != null -> openReview(prior)
+            local != null -> openLocalDraft(local)
+            else -> showEditor(ReviewEditorState("redeem", "申请使用「${card.title}」", cardId = card.id))
+        }
     }
 
     fun startCapture() {
@@ -254,17 +266,31 @@ internal class PlayerModel(application: Application) : AndroidViewModel(applicat
     }
 
     fun openLocalDraft(draft: ReviewDraft) {
-        val session = state.value.session ?: return
-        val room = state.value.room
+        val current = state.value
+        val session = current.session ?: return
+        val room = current.room
+        val now = room?.let(current::playingTime)
         if (room?.phase == Phase.ENDED) return
         val review = room?.reviews?.firstOrNull { it.id == draft.id } ?: room?.reviews?.firstOrNull {
-            draft.id == null && it.hasSameSubject(draft.kind, draft.taskId, draft.targetId) &&
-                it.status == "draft" && it.answer.orEmpty() == draft.answer.trim()
+            draft.id == null && it.hasSameSubject(draft.kind, draft.taskId, draft.targetId, draft.cardId) &&
+                (it.status == "draft" && it.answer.orEmpty() == draft.answer.trim() ||
+                    it.status == "pending" && draft.kind == "redeem")
+        }
+        if (review != null && !review.editor().canEdit(room, now)) {
+            openReview(review)
+            return
+        }
+        if (draft.kind == "task" && room != null && now != null && room.tasks.any { it.id == draft.taskId && room.taskExpired(it, now) }) {
+            val pending = room.taskReviews(draft.taskId).firstOrNull { it.status == "pending" }
+            if (pending != null) {
+                openReview(pending)
+                return
+            }
         }
         val serverPhoto = review?.hasPhoto ?: (!draft.photoChanged && draft.hasPhoto)
         val editor = ReviewEditorState(
             kind = draft.kind, title = draft.title, id = review?.id ?: draft.id, status = review?.status ?: draft.status,
-            taskId = draft.taskId, targetId = draft.targetId, note = review?.note,
+            taskId = draft.taskId, targetId = draft.targetId, cardId = draft.cardId, note = review?.note,
             answer = draft.answer, hasSavedPhoto = serverPhoto, photoChanged = draft.photoChanged,
             photoLoading = draft.hasPhoto, dirty = true, localKey = draft.key
         )
@@ -302,7 +328,8 @@ internal class PlayerModel(application: Application) : AndroidViewModel(applicat
     }
 
     fun setAnswer(answer: String) {
-        if (answer.unicodeLength() > 1000 || state.value.room?.phase == Phase.ENDED) return
+        val current = state.value
+        if (answer.unicodeLength() > 1000 || current.editor?.canEdit(current.room, current.room?.let(current::playingTime)) != true) return
         updateDraft { it.copy(answer = answer, dirty = true) }
     }
 
@@ -330,13 +357,21 @@ internal class PlayerModel(application: Application) : AndroidViewModel(applicat
     fun setPhoto(uri: Uri, afterRead: () -> Unit = {}) {
         val opened = state.value
         val session = opened.session ?: return
-        val key = opened.editor?.draftKey ?: return
+        val editor = opened.editor ?: return
+        val key = editor.draftKey ?: return
+        if (editor.kind !in setOf("task", "capture") || !editor.canEdit(opened.room, opened.room?.let(opened::playingTime))) {
+            afterRead()
+            return
+        }
         photoJob?.cancel()
         updateEditor { it.copy(photoLoading = true, photoError = null) }
         photoJob = viewModelScope.launch {
             try {
                 val photo = withContext(Dispatchers.IO) { readTaskPhoto(getApplication<Application>().contentResolver, uri) }
-                if (state.value.session != session || state.value.editor?.draftKey != key || state.value.room?.phase == Phase.ENDED) {
+                val latest = state.value
+                if (latest.session != session || latest.editor?.draftKey != key ||
+                    latest.editor?.canEdit(latest.room, latest.room?.let(latest::playingTime)) != true) {
+                    if (latest.session == session && latest.editor?.draftKey == key) updateEditor { it.copy(photoLoading = false) }
                     return@launch
                 }
                 drafts.writePhoto(session, key, photo)
@@ -352,9 +387,12 @@ internal class PlayerModel(application: Application) : AndroidViewModel(applicat
     }
 
     fun removePhoto() {
+        val current = state.value
+        val editor = current.editor ?: return
+        if (editor.kind !in setOf("task", "capture") || !editor.canEdit(current.room, current.room?.let(current::playingTime))) return
         photoJob?.cancel()
-        val session = state.value.session ?: return
-        state.value.editor?.draftKey?.let { drafts.removePhoto(session, it) }
+        val session = current.session ?: return
+        editor.draftKey?.let { drafts.removePhoto(session, it) }
         updateDraft { it.copy(photo = null, photoLoading = false, photoError = null, photoChanged = true, dirty = true) }
     }
 
@@ -377,29 +415,22 @@ internal class PlayerModel(application: Application) : AndroidViewModel(applicat
         val session = current.session ?: return
         val room = current.room ?: return
         val editor = current.editor ?: return
-        if (submit && !editor.canSubmit(room)) return
+        val now = current.playingTime(room)
+        if (!editor.canEdit(room, now) || submit && !editor.canSubmit(room, now)) return
         if (editor.photoLoading || current.syncProblem != null) return
         val verb = if (submit) "submit" else "draft"
         action(if (submit) "正在提交…" else "正在保存…") {
             val existing = editor.id ?: room.reviews.firstOrNull {
-                it.status == "draft" && it.hasSameSubject(editor.kind, editor.taskId, editor.targetId)
+                it.status == "draft" && it.hasSameSubject(editor.kind, editor.taskId, editor.targetId, editor.cardId)
             }?.id
-            val body = withContext(Dispatchers.Default) {
-                JSONObject().put("kind", editor.kind).put("action", verb).apply {
-                    existing?.let { put("id", it) }
-                    editor.taskId?.let { put("taskId", it) }
-                    editor.targetId?.let { put("targetId", it) }
-                    editor.cardId?.let { put("cardId", it) }
-                    if (editor.kind != "purchase") put("answer", editor.answer.trim())
-                    if (editor.photoChanged) put("photo", editor.photo?.let { Base64.encodeToString(it, Base64.NO_WRAP) }.orEmpty())
-                }
-            }
+            val body = withContext(Dispatchers.Default) { editor.reviewBody(verb, existing) }
             val knownIds = room.reviews.map(Review::id).toSet()
             val latest = mutate(session, listOf("v2", "reviews"), body, synchronize = true)
                 ?: error("Missing review snapshot")
             if (submit) {
                 editor.draftKey?.let { drafts.remove(session, it) }
-                mutableState.update { it.copy(editor = null, success = "已提交，请在审核查看进度") }
+                val feedback = if (editor.kind == "redeem") "用卡申请已送审，通过后扣除 1 张" else "已提交，请在审核查看进度"
+                mutableState.update { it.copy(editor = null, success = feedback) }
             } else {
                 val saved = latest.reviews.lastOrNull {
                     if (existing != null) it.id == existing else it.id !in knownIds &&
@@ -417,13 +448,15 @@ internal class PlayerModel(application: Application) : AndroidViewModel(applicat
     }
 
     fun deleteDraft(review: Review) {
-        val session = state.value.session ?: return
-        if (review.status != "draft") return
+        val current = state.value
+        val session = current.session ?: return
+        val phase = current.room?.phase ?: return
+        if (current.syncProblem != null || review.status != "draft" || phase in setOf(Phase.SETTLING, Phase.ENDED) ||
+            review.kind == "redeem" && phase !in setOf(Phase.ACTIVE, Phase.PAUSED)) return
         action("正在删除…") {
-            mutate(session, listOf("v2", "reviews"),
-                JSONObject().put("kind", review.kind).put("action", "delete").put("id", review.id), synchronize = true)
+            mutate(session, listOf("v2", "reviews"), review.editor().reviewBody("delete"), synchronize = true)
             review.taskId?.let { store.writeDraft(session, it, "") }
-            val draftKey = if (review.kind == "task") review.taskId?.let { "task:$it" } else "capture:${review.id}"
+            val draftKey = review.editor().draftKey
             draftKey?.let { drafts.remove(session, it) }
             updateLocalDrafts(session)
             mutableState.update { it.copy(editor = null, success = "草稿已删除") }
@@ -550,8 +583,8 @@ internal class PlayerModel(application: Application) : AndroidViewModel(applicat
             stopLocationSharing()
             return
         }
-        if (enabled && !penalty && (!room.locationSharing.enabled || !room.canSendMapLocations() ||
-            LocationReports.state.value.sharingStopPending)) {
+        if (enabled && (penalty && !room.canSendLocations() || !penalty && (!room.locationSharing.enabled ||
+            !room.canSendMapLocations() || LocationReports.state.value.sharingStopPending))) {
             showError("当前无法开启自动上报。")
             return
         }
@@ -565,8 +598,9 @@ internal class PlayerModel(application: Application) : AndroidViewModel(applicat
                 if (enabled && LocationReports.isStopped(application, session,
                         if (penalty) LocationSharingService.PENALTY else LocationSharingService.AUTO)) return@action
                 mutate(session, listOf("v2", "location", "consent"), body, synchronize = true)
-                if (enabled && (penalty || (state.value.room?.canSendMapLocations() == true &&
-                        !LocationReports.state.value.sharingStopPending))) {
+                val latest = state.value.room
+                if (enabled && (penalty && latest?.canSendLocations() == true || !penalty && latest?.canSendMapLocations() == true &&
+                    !LocationReports.state.value.sharingStopPending)) {
                     LocationSharingService.allowMode(application, penalty)
                 }
             }
@@ -597,7 +631,10 @@ internal class PlayerModel(application: Application) : AndroidViewModel(applicat
         }
     }
 
-    fun setLiveLocationConsent(consent: LiveLocationConsent, enabled: Boolean, expectedWindowId: String? = null) {
+    fun setLiveLocationConsent(
+        consent: LiveLocationConsent, enabled: Boolean, expectedWindowId: String? = null,
+        historyConsent: Boolean? = null, historyOnly: Boolean = false
+    ) {
         val current = state.value
         val session = current.session ?: return
         val room = current.room ?: return
@@ -618,7 +655,9 @@ internal class PlayerModel(application: Application) : AndroidViewModel(applicat
             retryLocationStops(session, tryLegacyExit = expectedWindowId == null && snapshotFresh)
             return
         }
-        val allowed = if (consent == LiveLocationConsent.AUTO) room.canAuthorizeLiveAuto() else room.canSendMapLocations()
+        val allowed = if (consent == LiveLocationConsent.AUTO) room.canAuthorizeLiveAuto() else
+            room.liveRoundOpen(room.serverNow.plusMillis((SystemClock.elapsedRealtime() - current.roomReceivedAt).coerceAtLeast(0L))) &&
+                !room.skipShareActive && current.syncProblem == null
         if (!room.locationSharing.liveTracking || (enabled && !allowed) ||
             (enabled && LocationReports.state.value.sharingStopPending) ||
             (windowChoice && (!room.liveLocationEligible ||
@@ -627,39 +666,39 @@ internal class PlayerModel(application: Application) : AndroidViewModel(applicat
             return
         }
         val mode = LocationSharingService.LIVE_REPORTING
-        action(if (enabled) "正在开启位置上报…" else "正在更新位置授权…") {
+        if (historyOnly && (!room.liveLocationJoined || !room.locationSharing.retainLastPoint || expectedWindowId == null)) {
+            showError("当前轮次已变化，请重新确认回看授权。")
+            return
+        }
+        action(if (enabled && !historyOnly) "正在开启位置上报…" else "正在更新位置授权…") {
             val running = mode in LocationSharingService.modes.value
             if (!enabled && running) {
                 LocationSharingService.stopMode(application, mode)
                 withTimeoutOrNull(1_000L) { LocationSharingService.modes.first { mode !in it } }
             }
             val body = JSONObject().put("enabled", enabled).put("scope", consent.wireValue)
-            if (windowChoice && expectedWindowId != null) body.put("windowId", expectedWindowId)
+            if (windowChoice && expectedWindowId != null) {
+                body.put("windowId", expectedWindowId)
+                if (room.locationSharing.retainLastPoint && historyConsent != null) body.put("historyConsent", historyConsent)
+            }
             LocationReports.consentLock.withLock {
                 if (LocationReports.state.value.sharingStopPending) return@action
                 if (windowChoice && state.value.room?.let {
-                        !it.locationSharing.publicActive || it.liveWindowId != expectedWindowId
+                        !it.liveRoundOpen(it.serverNow) || it.liveWindowId != expectedWindowId || it.skipShareActive ||
+                            !it.liveLocationEligible || (room.liveLocationJoined && !it.liveLocationJoined)
                     } != false) return@action
                 mutate(session, listOf("v2", "location", "consent"), body, synchronize = true,
                     operationRevision = room.revision)
                 if (windowChoice && expectedWindowId == null) {
                     LocationReports.discardStops(application, session, setOf(windowExitScope(null)))
                 }
-                if ((enabled || running) && state.value.room?.liveReportMode() != null &&
+                if (!historyOnly && (enabled || running) && state.value.room?.liveReportMode() != null &&
                     !LocationReports.state.value.sharingStopPending) {
                     LocationSharingService.allowMode(application, mode)
                 }
             }
-            val message = when (consent) {
-                LiveLocationConsent.AUTO -> when {
-                    !enabled -> "已关闭自动定位"
-                    state.value.room?.phase == Phase.WAITING -> "已授权，开赛后开始上报"
-                    else -> "已开启自动定位"
-                }
-                LiveLocationConsent.JOIN -> "已加入本次实时共享"
-                LiveLocationConsent.STOP -> "已停止位置上报并撤回位置"
-            }
-            mutableState.update { it.copy(success = message) }
+            // Consent and history status come from the latest room. A persistent success
+            // banner would outlive the window after an exit, pause or roster change.
         }
     }
 
@@ -800,6 +839,7 @@ internal class PlayerModel(application: Application) : AndroidViewModel(applicat
             } == true) return
         val app = getApplication<Application>()
         val sharing = room.locationSharing
+        if (!room.canSendLocations()) locationSampleJob?.cancel()
         val endedNow = current.room?.phase != Phase.ENDED && room.phase == Phase.ENDED
         if (endedNow) {
             photoJob?.cancel()
@@ -808,19 +848,21 @@ internal class PlayerModel(application: Application) : AndroidViewModel(applicat
             LocationReports.roomEnded(app, session)
         }
         LocationReports.reconcileWindowExits(app, session, room)
+        if (room.liveReportMode() != LiveReportMode.PUBLIC || current.room?.liveWindowId != room.liveWindowId) {
+            LocationReports.clearPublicPosition(session)
+        }
         if (sharing.sharingDisabled) {
             locationSampleJob?.cancel()
-            LocationReports.clearPublicPosition(session)
             LocationSharingService.stopMode(app, LocationSharingService.LIVE_REPORTING)
         }
         if (!room.canAuthorizeLiveAuto() || !room.liveAutoConsent || LocationReports.state.value.sharingStopPending) {
             preauthorizedLocation = null
-        } else if (room.phase == Phase.WAITING) {
+        } else if (room.phase == Phase.WAITING || (room.phase == Phase.PAUSED && current.room?.liveAutoConsent == false)) {
             preauthorizedLocation = session
         }
         val history = notifications.compare(session, current.room, room)
         LocationSharingService.updateLiveTracking(session, room)
-        if (!room.canSendLocations()) {
+        if (room.phase != Phase.PAUSED && !room.canSendLocations() || !room.viewer.active) {
             LocationSharingService.stopAll(app)
         } else {
             if (sharing.sharingDisabled || sharing.liveTracking || !sharing.enabled || !room.locationConsent) {
@@ -831,17 +873,28 @@ internal class PlayerModel(application: Application) : AndroidViewModel(applicat
             }
         }
         val sharingJustDisabled = sharing.sharingDisabled && current.room?.locationSharing?.sharingDisabled != true
+        var restoreSubmittedPhoto: String? = null
         mutableState.update {
             val editor = it.editor?.let { open ->
                 val review = room.reviews.firstOrNull { entry -> entry.id == open.id }
-                if (review != null && review.status !in EDITABLE_REVIEW_STATUSES) {
-                    open.copy(status = review.status, note = review.note, answer = review.answer.orEmpty(), dirty = false)
+                val authoritative = review?.editor()
+                if (authoritative != null && (!authoritative.canEdit(room) &&
+                    (open.status != authoritative.status || open.dirty || open.photoChanged || open.canEdit(current.room)) ||
+                    !open.dirty && (open.status != authoritative.status || open.answer != authoritative.answer || open.note != authoritative.note))) {
+                    if (authoritative.hasSavedPhoto) restoreSubmittedPhoto = authoritative.id
+                    authoritative
+                } else if (authoritative != null && open.status != authoritative.status) {
+                    open.copy(status = authoritative.status, note = authoritative.note)
                 } else open
             }
             it.copy(room = room, roomReceivedAt = SystemClock.elapsedRealtime(),
                 syncProblem = null, sessionUnavailable = false, editor = if (endedNow) null else editor,
                 localDrafts = if (endedNow) emptyList() else it.localDrafts, history = history,
                 mapSelf = it.mapSelf.takeIf { room.canUseLocalMap() && !sharingJustDisabled })
+        }
+        restoreSubmittedPhoto?.takeUnless { endedNow }?.let {
+            photoJob?.cancel()
+            loadPreview(it)
         }
         if (foreground && preauthorizedLocation == session && room.liveReportMode() != null && app.hasLocationPermission()) {
             if (runCatching { LocationSharingService.allowMode(app, LocationSharingService.LIVE_REPORTING) }.isSuccess) {
@@ -891,7 +944,9 @@ internal class PlayerModel(application: Application) : AndroidViewModel(applicat
                     }
                     val delayMillis = if (current.socketConnected && current.syncProblem == null &&
                         !LocationReports.state.value.retryableStopPending) 25_000L else 5_000L
-                    withTimeoutOrNull(delayMillis) { invalidations.receive() }
+                    val elapsedMillis = (SystemClock.elapsedRealtime() - current.roomReceivedAt).coerceAtLeast(0L)
+                    val planDelay = if (current.syncProblem == null) current.room?.nextPlanRefreshDelayMillis(elapsedMillis) else null
+                    withTimeoutOrNull(minOf(delayMillis, planDelay ?: delayMillis)) { invalidations.receive() }
                 }
             } finally {
                 invalidations.cancel()
@@ -930,9 +985,22 @@ internal fun Room.viewerCanPlay(): Boolean = phase == Phase.ACTIVE && viewer.act
 
 internal fun Room.taskHintCards(): List<MarketCard> = cards.filter { it.isTaskHint && (inventory[it.id] ?: 0) > 0 }
 
-internal fun Room.canUnlockTaskHint(task: GameTask): Boolean = viewerCanPlay() && task.published && task.claimed &&
-    task.eligible && !task.expired && task.hintAvailable && task.hint == null &&
+internal fun Room.canUnlockTaskHint(task: GameTask, now: Instant = playingTime()): Boolean = viewerCanPlay() && task.published && task.claimed &&
+    task.eligible && !task.teamTaken && !taskExpired(task, now) && task.hintAvailable && task.hint == null &&
     reviews.none { it.kind == "task" && it.taskId == task.id && it.status in setOf("pending", "approved") }
+
+internal fun PlayerState.playingTime(room: Room) = room.playingTime((SystemClock.elapsedRealtime() - roomReceivedAt).coerceAtLeast(0L))
+
+internal fun Room.playingTime(elapsedMillis: Long = 0L): Instant = when (phase) {
+    Phase.ACTIVE -> serverNow.plusMillis(elapsedMillis)
+    Phase.PAUSED -> pausedAt ?: serverNow
+    else -> serverNow
+}
+
+internal fun Room.matchDeadline() = deadline ?: serverNow.plusSeconds(remainingSeconds.toLong())
+
+internal fun Room.taskExpired(task: GameTask, now: Instant = playingTime()) = task.expired ||
+    task.endsAt?.let { it <= now } == true || phase == Phase.ACTIVE && matchDeadline() <= now
 
 internal fun Room.secondsAt(receivedAt: Long, now: Long): Int {
     if (phase == Phase.WAITING) return durationMinutes.coerceAtLeast(0) * 60
@@ -967,32 +1035,92 @@ private fun Throwable.playerMessage(): String = when (this) {
 
 internal val EDITABLE_REVIEW_STATUSES = setOf("draft", "pending", "rejected")
 
-private fun Review.hasSameSubject(kind: String, taskId: String?, targetId: String?) =
+private fun Review.hasSameSubject(kind: String, taskId: String?, targetId: String?, cardId: String?) =
     this.kind == kind && when (kind) {
         "task" -> taskId != null && this.taskId == taskId
         "capture" -> targetId != null && this.targetId == targetId
+        "redeem" -> cardId != null && this.cardId == cardId
         else -> false
     }
 
-internal fun Room.canSendLocations() = viewer.active && phase in setOf(Phase.ACTIVE, Phase.PAUSED)
+internal fun Room.canSendLocations() = viewer.active && phase == Phase.ACTIVE
 
 internal fun Room.canSendMapLocations() = canSendLocations() && !locationSharing.sharingDisabled
 
 internal fun Room.canAuthorizeLiveAuto() = locationSharing.liveTracking && !locationSharing.sharingDisabled &&
-    viewer.active && (phase == Phase.WAITING || canSendLocations())
+    viewer.active && phase in setOf(Phase.WAITING, Phase.ACTIVE, Phase.PAUSED)
 
-internal fun Room.canUseLocalMap() = viewer.active && (locationSharing.publicActive || locationSharing.sharingDisabled)
-internal fun Room.isStayRestricted() = stayUntil?.isAfter(serverNow) == true
+internal fun Room.canUseLocalMap() = viewer.active && (liveRoundOpen(serverNow) || locationSharing.sharingDisabled)
+internal fun Room.isStayRestricted(now: Instant = playingTime()) = staySecondsAt(now) > 0
 
-internal fun ReviewEditorState.canSubmit(room: Room): Boolean {
-    if ((status != null && status != "draft" && status != "rejected") || !room.viewerCanPlay()) return false
+internal fun Room.staySecondsAt(now: Instant): Long {
+    val millis = when (phase) {
+        Phase.PAUSED -> stayRemainingSeconds?.let { it * 1000L }
+            ?: stayUntil?.let { Duration.between(playingTime(), it).toMillis() }
+        Phase.ACTIVE -> stayUntil?.let { Duration.between(now, it).toMillis() }
+            ?: stayRemainingSeconds?.let { it * 1000L - Duration.between(serverNow, now).toMillis() }
+        else -> null
+    } ?: 0L
+    return (millis.coerceAtLeast(0L) + 999L) / 1000L
+}
+
+internal fun Review.editor() = ReviewEditorState(
+    kind = kind, title = title, id = id, status = status, taskId = taskId, targetId = targetId,
+    cardId = cardId, note = note, answer = answer.orEmpty(), hasSavedPhoto = hasPhoto, photoLoading = hasPhoto
+)
+
+internal fun ReviewEditorState.reviewBody(action: String, reviewId: String? = id) =
+    JSONObject().put("kind", kind).put("action", action).apply {
+        reviewId?.let { put("id", it) }
+        if (action != "delete") {
+            taskId?.let { put("taskId", it) }
+            targetId?.let { put("targetId", it) }
+            cardId?.let { put("cardId", it) }
+            if (kind != "purchase") put("answer", answer.trim())
+            if (kind != "redeem" && photoChanged) put("photo", photo?.let { Base64.encodeToString(it, Base64.NO_WRAP) }.orEmpty())
+        } else if (kind == "redeem") put("cardId", cardId)
+    }
+
+internal fun Room.taskReviews(taskId: String?) = reviews.filter { it.kind == "task" && it.taskId == taskId }
+
+internal fun Room.redeemReviews(cardId: String) = reviews.filter { it.kind == "redeem" && it.cardId == cardId }
+
+internal fun List<Review>.preferredTaskReview(): Review? = minByOrNull {
+    when (it.status) { "approved" -> 0; "pending" -> 1; "draft" -> 2; "rejected" -> 3; else -> 4 }
+}
+
+internal fun Room.canRequestCardUse(cardId: String?) = manualCardReview && viewer.active &&
+    viewer.role in setOf(Role.HUMAN, Role.GHOST) && phase in setOf(Phase.ACTIVE, Phase.PAUSED) &&
+    cards.any { it.id == cardId && it.effect.isNullOrEmpty() && (inventory[it.id] ?: 0) > 0 }
+
+internal fun ReviewEditorState.isExpiredPendingTask(room: Room?, now: Instant? = room?.playingTime()) =
+    kind == "task" && status == "pending" && room != null && now != null &&
+        room.tasks.any { it.id == taskId && room.taskExpired(it, now) }
+
+internal fun ReviewEditorState.canEdit(room: Room?, now: Instant? = room?.playingTime()): Boolean {
+    if (status != null && status !in EDITABLE_REVIEW_STATUSES || isExpiredPendingTask(room, now) ||
+        room?.phase in setOf(Phase.SETTLING, Phase.ENDED)) return false
     return when (kind) {
-        "task" -> !room.isStayRestricted() && answer.isNotBlank() && room.tasks.any { it.id == taskId && it.published && it.claimed && it.eligible && !it.expired } &&
+        "task", "capture", "purchase" -> true
+        "redeem" -> room == null || room.canRequestCardUse(cardId)
+        else -> false
+    }
+}
+
+internal fun ReviewEditorState.canSubmit(room: Room, now: Instant = room.playingTime()): Boolean {
+    if (!canEdit(room, now) || !room.viewerCanPlay() || room.matchDeadline() <= now ||
+        status == "pending" && (id == null || !dirty || kind == "purchase")) return false
+    return when (kind) {
+        "task" -> !room.isStayRestricted(now) && answer.isNotBlank() && room.tasks.any {
+            it.id == taskId && it.published && it.claimed && it.eligible && !it.teamTaken && !room.taskExpired(it, now)
+        } &&
             room.reviews.none { it.id != id && it.kind == "task" && it.taskId == taskId && it.status in setOf("pending", "approved") }
         "capture" -> room.viewer.role == Role.GHOST && hasPhoto &&
             room.players.any { it.id == targetId && it.active && it.role == Role.HUMAN } &&
             room.captures.none { it.id != id && it.ghostId == room.viewer.id && it.targetId == targetId && it.status == "pending" }
         "purchase" -> room.cards.any { it.id == cardId && it.status != "blocked" && room.viewer.score >= it.price }
+        "redeem" -> cardId != null && answer.trim().unicodeLength() <= 1000 &&
+            room.redeemReviews(cardId).none { it.id != id && it.status == "pending" }
         else -> false
     }
 }

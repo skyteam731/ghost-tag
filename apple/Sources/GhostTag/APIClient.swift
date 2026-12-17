@@ -155,6 +155,7 @@ struct SavedRoom: Codable, Equatable {
     let code: String
     let nickname: String
     let playerID: String?
+    var usesOwner: Bool? = nil
 }
 
 struct TaskDraft: Codable {
@@ -187,6 +188,7 @@ final class GameSession: ObservableObject {
     private var socketReady = false
     private var lastRefreshError: String?
     private var requestKeys: [String: UUID] = [:]
+    private var renewingOwner = false
 
     init(mode: SessionMode, defaults: UserDefaults = .standard) {
         self.mode = mode
@@ -200,7 +202,10 @@ final class GameSession: ObservableObject {
     }
 
     var lastHost: String { defaults.string(forKey: "lastHost.\(mode.rawValue)") ?? "" }
-    var lastGMSecret: String { mode == .gm ? Keychain.read("session.gm") ?? "" : "" }
+    var lastGMSecret: String {
+        guard mode == .gm, let secret = Keychain.read("session.gm"), !secret.hasPrefix("gto.") else { return "" }
+        return secret
+    }
 
     func reconnect() async {
         errorMessage = nil
@@ -236,7 +241,7 @@ final class GameSession: ObservableObject {
         syncState = "正在连接"
     }
 
-    func open(host: String, code: String, secret: String) async {
+    func open(host: String, code: String, secret: String, usesOwner: Bool = false) async {
         await perform {
             let client = try APIClient(host: host)
             let token = secret.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -244,14 +249,14 @@ final class GameSession: ObservableObject {
             let code = try validCode(code)
             let snapshot = try await client.decode(RoomSnapshot.self, request: client.request("/rooms/\(code)", bearer: token))
             guard snapshot.viewer.role == .gm else { throw ClientError.message("此密钥无法以主持人身份打开房间。") }
-            remember(.init(host: client.origin.absoluteString, code: code, nickname: "", playerID: nil), credential: token)
+            remember(.init(host: client.origin.absoluteString, code: code, nickname: "", playerID: nil, usesOwner: usesOwner), credential: token)
             applyInitial(snapshot)
             startUpdates()
         }
     }
 
     func create(host: String, secret: String, name: String, minutes: Int, ghosts: Int,
-                preset: [String: Any]? = nil) async {
+                preset: [String: Any]? = nil, usesOwner: Bool = false) async {
         await perform {
             let client = try APIClient(host: host)
             let token = secret.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -266,7 +271,7 @@ final class GameSession: ObservableObject {
             } catch ClientError.server(400, let message) where preset != nil {
                 throw ClientError.message("未能导入预设。\(message) 若使用旧服务端，请升级或移除预设后建房。")
             }
-            remember(.init(host: client.origin.absoluteString, code: try validCode(response.code), nickname: "", playerID: nil), credential: token)
+            remember(.init(host: client.origin.absoluteString, code: try validCode(response.code), nickname: "", playerID: nil, usesOwner: usesOwner), credential: token)
             await enterSavedRoom()
         }
     }
@@ -290,7 +295,12 @@ final class GameSession: ObservableObject {
         await perform {
             guard let saved, let credential else { throw ClientError.message("请先连接房间。") }
             let client = try APIClient(host: saved.host)
-            let _: APIEnvelope = try await post(APIEnvelope.self, using: client, path: "/rooms/\(saved.code)\(path)", bearer: credential, body: body)
+            do {
+                let _: APIEnvelope = try await post(APIEnvelope.self, using: client, path: "/rooms/\(saved.code)\(path)", bearer: credential, body: body)
+            } catch ClientError.server(409, let message) {
+                await refresh(showError: false)
+                throw ClientError.server(status: 409, message: message)
+            }
             if path == "/leave" {
                 clearSession()
             } else {
@@ -299,6 +309,38 @@ final class GameSession: ObservableObject {
             }
         }
     }
+
+    #if os(macOS)
+    private func issueOwnerTicket(_ client: APIClient) async throws -> String {
+        struct Ticket: Decodable { let hostTicket: String }
+        guard mode == .gm, let identity = try LocalOwner.load() else {
+            throw ClientError.message("请先在「云端赛报与密钥」中创建并绑定本机管理员。")
+        }
+        let body = try JSONSerialization.data(withJSONObject: ["action": "host"])
+        var request = client.request("/archive", httpBody: body, key: UUID())
+        try identity.authorize(&request)
+        let ticket = try await client.decode(Ticket.self, request: request)
+        guard ticket.hostTicket.hasPrefix("gto.") else { throw ClientError.message("主持凭证无效。") }
+        return ticket.hostTicket
+    }
+
+    func ownerHostingTicket(host: String) async -> String? {
+        var token: String?
+        await perform {
+            token = try await issueOwnerTicket(APIClient(host: host))
+        }
+        return token
+    }
+
+    func locationHistory() async throws -> LocationHistoryReply {
+        guard mode == .gm, let saved, let credential else { throw ClientError.message("请先连接主持房间。") }
+        let client = try APIClient(host: saved.host)
+        let request = client.request("/rooms/\(saved.code)/v2/location/history", bearer: credential)
+        let reply = try await client.decode(LocationHistoryReply.self, request: request)
+        guard self.saved?.code == saved.code, self.saved?.host == saved.host else { throw CancellationError() }
+        return reply
+    }
+    #endif
 
     func photo(for submission: Submission) async throws -> Data {
         guard let saved, let credential else { throw ClientError.message("请先连接房间。") }
@@ -341,27 +383,35 @@ final class GameSession: ObservableObject {
                 await refresh(showError: false)
             }
         }
-        do { try await submitLocation(location, mode: mode); return true }
+        do { return try await submitLocation(location, mode: mode) }
         catch { return false }
     }
 
-    func submitLocation(_ location: CLLocation, mode: String) async throws {
+    @discardableResult
+    func submitLocation(_ location: CLLocation, mode: String) async throws -> Bool {
         try Task.checkCancellation()
         guard let saved, let credential else { throw ClientError.message("请先连接房间。") }
         let client = try APIClient(host: saved.host)
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        let body: [String: Any] = [
+        var body: [String: Any] = [
             "latitude": location.coordinate.latitude,
             "longitude": location.coordinate.longitude,
             "accuracy": location.horizontalAccuracy,
             "sampledAt": formatter.string(from: location.timestamp),
             "mode": mode
         ]
+        if mode == "live", room?.canViewLive != nil {
+            guard let window = room?.liveWindowId, room?.liveLocationJoined == true else {
+                throw ClientError.message("本轮已结束，请刷新位置共享。")
+            }
+            body["windowId"] = window
+        }
         let encoded = try JSONSerialization.data(withJSONObject: body)
         let request = client.request("/rooms/\(saved.code)/v2/location",
                                      bearer: credential, httpBody: encoded, key: UUID())
-        _ = try await client.decode(APIEnvelope.self, request: request)
+        let receipt = try await client.decode(APIEnvelope.self, request: request)
+        return receipt.ok && receipt.accepted != false
     }
 
     func draft(for taskID: String) -> TaskDraft {
@@ -409,6 +459,41 @@ final class GameSession: ObservableObject {
             applyInitial(snapshot)
         } catch {
             guard !Task.isCancelled, expectedGeneration == generation, sequence >= appliedFetch else { return }
+            #if os(macOS)
+            // An expired owner ticket can be renewed with a fresh signature.
+            // Never upgrade a player or a regular host to the owner's identity.
+            if case ClientError.server(401, _) = error, mode == .gm, saved.usesOwner == true,
+               credential.hasPrefix("gto.") {
+                guard !renewingOwner else { return }
+                renewingOwner = true
+                defer { renewingOwner = false }
+                do {
+                    let newToken = try await issueOwnerTicket(client)
+                    guard expectedGeneration == generation, !Task.isCancelled else { return }
+                    let request = client.request("/rooms/\(saved.code)", bearer: newToken)
+                    let state = try await client.decode(RoomSnapshot.self, request: request)
+                    guard expectedGeneration == generation, !Task.isCancelled else { return }
+                    guard state.viewer.role == .gm, state.code == saved.code else {
+                        throw ClientError.message("续签后房间身份不一致，请重新打开。")
+                    }
+                    self.credential = newToken
+                    Keychain.store(newToken, key: "session.gm")
+                    errorMessage = nil
+                    lastRefreshError = nil
+                    applyInitial(state)
+                    startUpdates()
+                    return
+                } catch {
+                    guard expectedGeneration == generation, !Task.isCancelled else { return }
+                    disconnect()
+                    room = nil
+                    syncState = "主持凭证已过期"
+                    errorMessage = "本机管理员续签失败，请重试。\(error.localizedDescription)"
+                    lastRefreshError = errorMessage
+                    return
+                }
+            }
+            #endif
             appliedFetch = sequence
             syncState = "连接中断 · 重试中"
             if let failure = error as? ClientError, failure.sessionEnded {

@@ -58,4 +58,45 @@ class PlayerNavigationTest {
         compose.onNodeWithText("确认使用").assertIsDisplayed()
     }
 
+    @Test fun heldPlainCardsOfferManualUseInTheInventoryDuringPause() {
+        val room = fixture()
+        val card = MarketCard("c1", "城市观察券", "", 0, "blocked")
+        showRoom(room = room.copy(phase = Phase.PAUSED, manualCardReview = true,
+            cards = listOf(card), inventory = mapOf(card.id to 1)))
+        compose.onNodeWithText("卡片").performClick()
+        compose.onNodeWithText("申请使用").assertDoesNotExist()
+        compose.onNodeWithText("我的卡包").performClick()
+        compose.onNodeWithText("申请使用").performScrollTo().assertIsDisplayed()
+    }
+
+    @Test fun taskCardsShowCardRewardsAndLetPlayersChooseWhichHintCardToSpend() {
+        val room = fixture()
+        val reward = MarketCard("reward", "观察员纪念卡", "", 0, "blocked")
+        val hintA = MarketCard("hint-a", "线索卡 A", "", 0, "available", "taskHint")
+        val hintB = hintA.copy(id = "hint-b", title = "线索卡 B")
+        val task = room.tasks.first().copy(claimed = true, rewardCardId = reward.id, hintAvailable = true)
+        showRoom(room = room.copy(tasks = listOf(task), cards = listOf(reward, hintA, hintB),
+            inventory = mapOf(hintA.id to 1, hintB.id to 1)))
+        compose.onNodeWithText("任务").performClick()
+        compose.onNodeWithText("卡片 · 观察员纪念卡").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("使用提示卡").performScrollTo().performClick()
+        compose.onNodeWithText("选择提示卡").assertIsDisplayed()
+        compose.onNodeWithText(hintA.title).assertIsDisplayed()
+        compose.onNodeWithText(hintB.title).performClick()
+        compose.onNodeWithText("消耗 1 张「${hintB.title}」", substring = true).assertIsDisplayed()
+    }
+
+    @Test fun expiredPendingTaskDisplaysTheSubmittedAnswerAsReadOnly() {
+        val room = fixture()
+        val task = room.tasks[1].copy(expired = true)
+        val pending = room.reviews.first().copy(status = "pending", answer = "已送审的凭证")
+        showRoom(editor = pending.editor().copy(answer = "尚未送审的改动", dirty = true),
+            room = room.copy(tasks = listOf(task), reviews = listOf(pending)))
+        compose.onNodeWithText("任务已截止。凭证已送审，等待主持人审核。").assertIsDisplayed()
+        compose.onNodeWithText("已送审的凭证").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("尚未送审的改动").assertDoesNotExist()
+        compose.onNodeWithText("保存修改并送审").assertDoesNotExist()
+        compose.onNodeWithText("撤回审核并同步草稿").assertDoesNotExist()
+    }
+
 }

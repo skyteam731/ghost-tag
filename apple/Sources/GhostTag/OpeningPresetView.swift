@@ -20,10 +20,7 @@ struct OpeningPresetView: View {
                     }
                     Divider()
                     Button("自选开场任务…") {
-                        if preset == nil {
-                            preset = OpeningPreset(version: 1, name: name, durationMinutes: minutes,
-                                ghostCount: ghosts, locationMode: .manual, taskIds: [])
-                        }
+                        startPreset()
                         editTasks = true
                     }
                 }.fixedSize()
@@ -35,6 +32,9 @@ struct OpeningPresetView: View {
                     Link("去网页选题", destination: link)
                 }
             }
+            if preset == nil {
+                Button("设置位置共享与时刻表", systemImage: "location", action: startPreset)
+            }
             if let kit = preset {
                 Picker("位置共享", selection: Binding(
                     get: { preset?.locationMode ?? kit.locationMode },
@@ -43,6 +43,21 @@ struct OpeningPresetView: View {
                     ForEach(OpeningPreset.LocationMode.allCases, id: \.self) { mode in
                         Text(mode.title).tag(mode)
                     }
+                }
+                if kit.locationMode == .timetable {
+                    GMLocationSchedule(minutes: Binding(
+                        get: { preset?.scheduleMinutes ?? [] },
+                        set: { preset?.scheduleMinutes = $0 }
+                    ), duration: minutes)
+                }
+                if kit.locationMode != .off {
+                    GMLocationRules(audience: Binding(
+                        get: { preset?.audienceRule ?? "all" },
+                        set: { preset?.audienceRule = $0 }
+                    ), retainLastPoint: Binding(
+                        get: { preset?.retainLastPoint ?? false },
+                        set: { preset?.retainLastPoint = $0 }
+                    ), locked: false)
                 }
                 HStack {
                     Button("开场任务 · \(kit.taskIds.count) 张", systemImage: "checklist") { editTasks = true }
@@ -60,7 +75,7 @@ struct OpeningPresetView: View {
                     Text(kit.taskIds.map { id in OpeningPreset.catalog.first { $0.id == id }?.title ?? id }
                         .joined(separator: " · ")).lineLimit(2).font(.callout).foregroundStyle(.secondary)
                 }
-                Text("使用预设建房需配套 0.2.7 服务端。").font(.caption).foregroundStyle(.secondary)
+                Text("时刻表、观看规则和按轮回看需要新版服务端。").font(.caption).foregroundStyle(.secondary)
             }
             if let message { Text(message).foregroundStyle(.red).font(.callout) }
         }
@@ -70,6 +85,13 @@ struct OpeningPresetView: View {
         }
         .sheet(isPresented: $editTasks) {
             OpeningTaskSelection(selected: preset?.taskIds ?? []) { preset?.taskIds = $0 }
+        }
+    }
+
+    private func startPreset() {
+        if preset == nil {
+            preset = OpeningPreset(version: 1, name: name, durationMinutes: minutes,
+                                   ghostCount: ghosts, locationMode: .manual, taskIds: [])
         }
     }
 
@@ -154,15 +176,21 @@ struct ExportOpeningPreset: View {
             let automatic = sharing?.enabled == true && sharing?.publicationMode == "automatic" &&
                 sharing?.startsAt == nil && sharing?.participantIds == nil
             // A timed or restricted audience must not become all players in the next game.
-            let mode: OpeningPreset.LocationMode = sharing?.sharingDisabled == true ? .off : (automatic ? .automatic : .manual)
+            let timetable = sharing?.enabled == true && sharing?.publicationMode == "timetable" && sharing?.participantIds == nil
+            let mode: OpeningPreset.LocationMode = if sharing?.sharingDisabled == true { .off }
+                else if timetable { .timetable }
+                else if automatic { .automatic }
+                else { .manual }
             let allowed = Set(OpeningPreset.catalog.map(\.id))
             let ids = room.tasks.filter { $0.published && $0.expired != true && allowed.contains($0.id) }.map(\.id)
             let template = OpeningPreset(version: 1, name: room.name, durationMinutes: room.durationMinutes,
-                                         ghostCount: room.ghostCount, locationMode: mode, taskIds: ids)
+                                         ghostCount: room.ghostCount, locationMode: mode, taskIds: ids,
+                                         scheduleMinutes: timetable ? sharing?.scheduleMinutes : nil,
+                                         audienceRule: sharing?.audienceRule, retainLastPoint: sharing?.retainLastPoint)
             do { try savePreset(template) }
             catch { message = error.localizedDescription }
         }
-        .help("仅保存基础赛制和可用的内置任务编号。分轮、限时或指定名单的共享在导出后改为手动发起。")
+        .help("保存赛制、共享规则和内置任务编号，不含位置和名单。限时、分轮或指定名单的共享改为手动发起。")
         .alert("预设未保存", isPresented: Binding(get: { message != nil }, set: { if !$0 { message = nil } })) {
             Button("关闭") {}
         } message: { Text(message ?? "") }

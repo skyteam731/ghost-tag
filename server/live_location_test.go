@@ -11,7 +11,7 @@ func TestLiveLocationAudienceAndCadence(t *testing.T) {
 	participant := player{ID: "human-1", Role: human, Active: true}
 	opponent := player{ID: "ghost-1", Role: ghost, Active: true}
 	host := player{ID: gm, Role: gm, Active: true}
-	g := room{Status: paused, Players: []player{participant, opponent}}
+	g := room{Status: active, Players: []player{participant, opponent}}
 	settings := locationSettings{Enabled: true, IntervalMinutes: 1, PublicationMode: "automatic", StartsAt: &start, EndsAt: &end}
 	before := start.Add(-time.Minute)
 	if err := setLocationSharing(nil, nil, &g, host, before, settings); err != nil {
@@ -88,7 +88,7 @@ func TestLiveLocationParticipantSelection(t *testing.T) {
 	alice := player{ID: "alice", Role: human, Active: true}
 	bob := player{ID: "bob", Role: ghost, Active: true}
 	host := player{ID: gm, Role: gm, Active: true}
-	g := room{Status: paused, Players: []player{alice, bob}, LiveAutoConsent: map[string]bool{alice.ID: true, bob.ID: true}}
+	g := room{Status: active, Players: []player{alice, bob}, LiveAutoConsent: map[string]bool{alice.ID: true, bob.ID: true}}
 	selected := []string{alice.ID}
 	settings := locationSettings{Enabled: true, IntervalMinutes: 1, PublicationMode: "manual", PublicActive: true, ParticipantIDs: &selected}
 	if err := setLocationSharing(nil, nil, &g, host, now, settings); err != nil {

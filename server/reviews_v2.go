@@ -35,8 +35,16 @@ func (a *api) saveReview(r *http.Request, tx pgx.Tx, g *room, viewer player, now
 	if in.Action != "submit" && in.Action != "draft" && in.Action != "delete" {
 		return invalid("请选择提交、保存草稿或删除草稿。")
 	}
-	if in.Kind != "purchase" && in.Kind != "task" && in.Kind != "capture" {
+	if in.Kind != "purchase" && in.Kind != "task" && in.Kind != "capture" && in.Kind != "redeem" {
 		return invalid("未知审核类型。")
+	}
+	if in.Kind == "redeem" {
+		if g.Status != active && g.Status != paused {
+			return wrongPhase()
+		}
+		if in.CardID == "" || in.Photo != nil || in.TaskID != "" || in.TargetID != "" {
+			return invalid("用卡申请只需卡片和可选的文字说明。")
+		}
 	}
 	record := reviewRecord{ID: in.ID, Kind: in.Kind, PlayerID: viewer.ID, TaskID: in.TaskID, TargetID: in.TargetID, CardID: in.CardID}
 	ctx := r.Context()
@@ -61,6 +69,9 @@ func (a *api) saveReview(r *http.Request, tx pgx.Tx, g *room, viewer player, now
 		}
 		if record.ID != in.ID || record.PlayerID != viewer.ID || record.Kind != in.Kind {
 			return missing()
+		}
+		if record.Kind == "redeem" && record.CardID != in.CardID {
+			return invalid("原申请不能更换卡片，请另建申请。")
 		}
 		if record.Status != pending && record.Status != rejected && record.Status != "draft" {
 			return failure(409, "review_locked", "该记录已生效，需由主持人处理。")
@@ -137,7 +148,17 @@ func (a *api) saveReview(r *http.Request, tx pgx.Tx, g *room, viewer player, now
 	if in.Action == "submit" {
 		record.Status = pending
 	}
-	if record.Kind == "task" {
+	if record.Kind == "redeem" {
+		if in.Action == "submit" || in.ID == "" {
+			if err := g.redeemable(viewer.ID, record.CardID); err != nil {
+				return err
+			}
+		}
+		if in.Action == "submit" && g.hasPendingRedemption(viewer.ID, record.CardID, record.ID) {
+			return failure(409, "redemption_pending", "这张卡已有待审申请，可直接修改原申请。")
+		}
+		record.Title = "使用「" + g.Shop[record.CardID].Title + "」"
+	} else if record.Kind == "task" {
 		card, ok := g.effectiveTask(record.TaskID, a.cards)
 		if !ok || !g.Published[record.TaskID] {
 			return missing()
@@ -192,7 +213,7 @@ func (a *api) saveReview(r *http.Request, tx pgx.Tx, g *room, viewer player, now
 	g.addReview(record)
 	if record.Kind == "task" {
 		g.Submissions = append(g.Submissions, submission{ID: record.ID, Team: team, TaskID: record.TaskID, PlayerID: viewer.ID, Status: record.Status})
-	} else {
+	} else if record.Kind == "capture" {
 		g.Captures = append(g.Captures, capture{ID: record.ID, GhostID: viewer.ID, TargetID: record.TargetID, Status: record.Status})
 	}
 	return nil
@@ -242,7 +263,18 @@ func (a *api) decideReview(r *http.Request, tx pgx.Tx, g *room, viewer player, n
 	if in.Decision != "approve" && in.Decision != "reject" {
 		return invalid("请选择通过或驳回。")
 	}
-	if record.Kind == "purchase" {
+	if record.Kind == "redeem" {
+		if g.Status != active && g.Status != paused {
+			return wrongPhase()
+		}
+		if in.Decision == "approve" {
+			if err := g.redeemable(record.PlayerID, record.CardID); err != nil {
+				return err
+			}
+			g.grantCard(record.PlayerID, record.CardID, -1)
+			g.setUsedCardQuantity(record.PlayerID, record.CardID, g.UsedInventory[record.PlayerID][record.CardID]+1)
+		}
+	} else if record.Kind == "purchase" {
 		if g.Status != active && g.Status != paused {
 			return wrongPhase()
 		}

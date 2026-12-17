@@ -27,7 +27,7 @@ func newAPI(ctx context.Context, pool *pgxpool.Pool, gmSecret string, playerSecr
 	}
 	hub := newHub(ctx.Done())
 	a := &api{
-		store:   &store{pool: pool, onChange: hub.publish},
+		store:   &store{pool: pool, onChange: hub.publish, onLive: hub.publishLive},
 		catalog: catalog, cards: make(map[string]task), events: hub,
 		adminDigest: sha256.Sum256([]byte(gmSecret)), playerKey: playerSecret,
 	}
@@ -74,6 +74,10 @@ func run() error {
 	a, err := newAPI(ctx, pool, adminSecret, []byte(playerSecret))
 	if err != nil {
 		return fmt.Errorf("initialize application: %w", err)
+	}
+	a.owner, err = configureOwner(os.Getenv("GHOST_OWNER_ID"), os.Getenv("GHOST_OWNER_PUBLIC_KEY"))
+	if err != nil {
+		return err
 	}
 	go monitorDeadlines(ctx, a.store)
 	go monitorUploads(ctx, a.store)

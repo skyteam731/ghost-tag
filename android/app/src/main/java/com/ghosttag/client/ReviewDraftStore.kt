@@ -15,7 +15,8 @@ internal data class ReviewDraft(
     val status: String?,
     val answer: String,
     val photoChanged: Boolean,
-    val hasPhoto: Boolean
+    val hasPhoto: Boolean,
+    val cardId: String? = null
 )
 
 internal class ReviewDraftStore(context: Context) {
@@ -35,7 +36,7 @@ internal class ReviewDraftStore(context: Context) {
     fun save(session: Session, editor: ReviewEditorState) {
         val key = editor.draftKey ?: return
         val data = JSONObject().put("key", key).put("kind", editor.kind).put("title", editor.title)
-            .put("id", editor.id).put("taskId", editor.taskId).put("targetId", editor.targetId)
+            .put("id", editor.id).put("taskId", editor.taskId).put("targetId", editor.targetId).put("cardId", editor.cardId)
             .put("status", editor.status).put("answer", editor.answer)
             .put("photoChanged", editor.photoChanged).put("hasPhoto", editor.hasPhoto)
         records.edit().putString(preferenceKey(session, key), data.toString()).apply()
@@ -95,7 +96,7 @@ internal class ReviewDraftStore(context: Context) {
         fun optional(key: String) = fields.optString(key).takeIf { it.isNotEmpty() && it != "null" }
         ReviewDraft(fields.getString("key"), fields.getString("kind"), fields.getString("title"), optional("id"),
             optional("taskId"), optional("targetId"), optional("status"), fields.optString("answer"),
-            fields.optBoolean("photoChanged"), fields.optBoolean("hasPhoto"))
+            fields.optBoolean("photoChanged"), fields.optBoolean("hasPhoto"), optional("cardId"))
     }.getOrNull()
 }
 
@@ -103,5 +104,6 @@ internal val ReviewEditorState.draftKey: String?
     get() = localKey ?: when (kind) {
         "task" -> taskId?.let { "task:$it" }
         "capture" -> "capture:${id ?: "new"}"
+        "redeem" -> cardId?.let { "redeem:$it" }
         else -> null
     }

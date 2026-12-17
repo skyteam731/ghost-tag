@@ -152,7 +152,8 @@ internal fun LivePositionsMap(room: Room, positions: List<Position>) {
     }
 
     GameCard {
-        Text("实时地图", style = MaterialTheme.typography.titleMedium)
+        Text(if (room.locationSharing.sharingDisabled) "本机地图" else "可见位置 · ${markers.size}",
+            style = MaterialTheme.typography.titleMedium)
         Box(
             Modifier.fillMaxWidth().height(318.dp).clip(ButtonShape).background(CanvasWhite)
                 .onGloballyPositioned { coordinates ->
@@ -230,7 +231,7 @@ internal fun LivePositionsMap(room: Room, positions: List<Position>) {
                     val (color, label) = markerStyle(marker.role)
                     drawCircle(color, radius, point)
                     val baseline = point.y - (labelPaint.ascent() + labelPaint.descent()) / 2
-                    drawContext.canvas.nativeCanvas.drawText(label, point.x, baseline, labelPaint)
+                    drawContext.canvas.nativeCanvas.drawText(if (marker.own) "我" else label, point.x, baseline, labelPaint)
                 }
             }
             Surface(
@@ -372,7 +373,7 @@ private fun streetScale(camera: StreetCamera, tilePixels: Double, maxPixels: Flo
 }
 
 private fun markerStyle(role: Role): Pair<Color, String> = when (role) {
-    Role.GM -> Color(0xFF77501E) to "主"
+    Role.GM -> Color(0xFF77501E) to "GM"
     Role.HUMAN -> Color(0xFF375F40) to "人"
     Role.GHOST -> Color(0xFF693A81) to "鬼"
     Role.UNASSIGNED -> DarkLine to "员"

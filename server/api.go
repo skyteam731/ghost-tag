@@ -57,6 +57,7 @@ func wrongPhase() *apiError {
 }
 
 type api struct {
+	owner       archiveOwner
 	store       *store
 	catalog     []task
 	cards       map[string]task
@@ -68,6 +69,7 @@ type api struct {
 func (a *api) routes() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", a.health)
+	mux.HandleFunc("POST /api/v1/archive", a.archive)
 	mux.HandleFunc("POST /api/v1/rooms", a.createRoom)
 	mux.HandleFunc("POST /api/v1/rooms/{code}/join", a.join)
 	mux.HandleFunc("GET /api/v1/rooms/{code}", a.snapshot)
@@ -126,7 +128,7 @@ func bearer(r *http.Request) string {
 
 func (a *api) isGM(value string) bool {
 	hash := sha256.Sum256([]byte(value))
-	return value != "" && hmac.Equal(hash[:], a.adminDigest[:])
+	return value != "" && (hmac.Equal(hash[:], a.adminDigest[:]) || a.validHostingTicket(value, time.Now()))
 }
 
 func (a *api) viewer(ctx context.Context, tx pgx.Tx, g *room, credential string) (player, error) {
@@ -242,6 +244,12 @@ func (a *api) createRoom(w http.ResponseWriter, r *http.Request) {
 	if err := input.Preset.validate(input.RulesVersion, a.cards); err != nil {
 		respond(w, r, nil, err)
 		return
+	}
+	if p := input.Preset; p != nil {
+		if err := validateSchedule(p.LocationMode, p.ScheduleMinutes, input.DurationMinutes, p.AudienceRule); err != nil {
+			respond(w, r, nil, err)
+			return
+		}
 	}
 	value, err := a.store.create(r.Context(), name, input.DurationMinutes, input.GhostCount, input.RulesVersion == 2, input.Preset, key)
 	respond(w, r, value, err)
@@ -419,13 +427,28 @@ func (a *api) publishTask(g *room, id string, now time.Time) error {
 	if g.Expired[id] {
 		return wrongPhase()
 	}
-	if cfg, ok := g.TaskConfigs[id]; ok && cfg.DurationMinutes > 0 && !g.Published[id] {
-		end := now.Add(time.Duration(cfg.DurationMinutes) * time.Minute)
-		cfg.EndsAt = &end
-		g.TaskConfigs[id] = cfg
+	if !g.Published[id] {
+		if cfg, ok := g.TaskConfigs[id]; ok && cfg.ReleaseMinute != nil {
+			previous := *cfg.ReleaseMinute
+			cfg.ReleaseMinute = nil
+			g.TaskConfigs[id] = cfg
+			g.clearEmptyWave(previous)
+		}
+		if g.Status != waiting {
+			g.startTaskTimer(id, g.gameNow(now))
+		}
 	}
 	g.Published[id] = true
 	return nil
+}
+
+func (g *room) startTaskTimer(id string, at time.Time) {
+	cfg := g.TaskConfigs[id]
+	if cfg.DurationMinutes > 0 {
+		end := at.Add(time.Duration(cfg.DurationMinutes) * time.Minute)
+		cfg.EndsAt = &end
+		g.TaskConfigs[id] = cfg
+	}
 }
 
 func (a *api) claim(r *http.Request, _ pgx.Tx, g *room, viewer player, now time.Time, _ emptyInput) error {
@@ -584,6 +607,9 @@ func (a *api) reviewCapture(r *http.Request, _ pgx.Tx, g *room, _ player, _ time
 
 func (a *api) announce(_ *http.Request, _ pgx.Tx, g *room, _ player, now time.Time, input messageInput) error {
 	message, valid := bounded(input.Message, 1, 500)
+	if g.announcementSlots() >= 150 {
+		return invalid("本局公告和待发提醒已达到 150 条。")
+	}
 	if !valid {
 		return invalid("公告需为 1 到 500 字。")
 	}
@@ -606,6 +632,7 @@ func (a *api) leave(_ *http.Request, _ pgx.Tx, g *room, viewer player, _ time.Ti
 	delete(g.PublicLocationConsent, viewer.ID)
 	delete(g.LiveAutoConsent, viewer.ID)
 	delete(g.LiveParticipation, viewer.ID)
+	g.forgetCurrentPoint(viewer.ID)
 	delete(g.PenaltyLocationConsent, viewer.ID)
 	for id, penalty := range g.Penalties {
 		if penalty.PlayerID == viewer.ID {

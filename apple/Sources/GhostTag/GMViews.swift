@@ -4,6 +4,7 @@ import UniformTypeIdentifiers
 
 private enum GMPage: String, CaseIterable, Identifiable {
     case overview = "总览"
+    case plan = "比赛计划"
     case tasks = "任务"
     case cards = "卡片目录"
     case location = "位置共享"
@@ -15,6 +16,7 @@ private enum GMPage: String, CaseIterable, Identifiable {
     var icon: String {
         switch self {
         case .overview: "rectangle.grid.2x2"
+        case .plan: "calendar.badge.clock"
         case .tasks: "checklist"
         case .cards: "rectangle.on.rectangle.angled"
         case .location: "location"
@@ -66,10 +68,9 @@ struct GMRoomView: View {
     @State private var uploadError: String?
     @State private var mediaKind = "file"
     @State private var showAlerts = false
-    @State private var locating = false
-    @State private var locationError: String?
-    @StateObject private var sampler = RoomLocationSampler()
-    @Environment(\.scenePhase) private var scenePhase
+    @State private var showingLiveMap = false
+    @State private var editingMatch = false
+    @State private var planDraft: GMPlanDraft?
 
     var body: some View {
         NavigationSplitView {
@@ -100,6 +101,9 @@ struct GMRoomView: View {
                     SessionFeedback(session: session)
                     switch page ?? .overview {
                     case .overview: overview { scroll.scrollTo("playerRoster", anchor: .top) }
+                    case .plan:
+                        GMMatchPlan(room: room, session: session, editing: $planDraft,
+                                    openSettings: { selectedEditor = .location }, newTask: { selectedEditor = .task(nil) })
                     case .tasks: tasks
                     case .cards: cards
                     case .location: location
@@ -113,7 +117,8 @@ struct GMRoomView: View {
             }
             .toolbar {
                 Menu("设置", systemImage: "gearshape") {
-                    Button("位置共享设置") { selectedEditor = .location }
+                    Button(room.status == .active ? "查看位置共享设置" : "位置共享设置") { selectedEditor = .location }
+                        .disabled(!room.canConfigure)
                     Button("前往位置共享") { page = .location }
                     Button("通知设置") { showAlerts = true }
                 }
@@ -123,8 +128,16 @@ struct GMRoomView: View {
                 .keyboardShortcut("r", modifiers: .command)
             }
         }
-        .task(id: room.liveLocationJoined == true && scenePhase == .active ? room.code : "") {
-            if room.liveLocationJoined == true && scenePhase == .active { await shareLiveLocation() }
+        .sheet(isPresented: $editingMatch) {
+            GMPausedMatch(session: session, room: room)
+        }
+        .sheet(item: $planDraft) { draft in
+            GMPlanEditor(session: session, draft: draft) {
+                publishSelection.removeAll()
+            }
+        }
+        .sheet(isPresented: $showingLiveMap) {
+            GMLiveMap(session: session)
         }
         .sheet(item: $selectedReview) { review in
             ReviewSheet(session: session, room: room, review: review, filteredNextPending: nextPendingReview) {
@@ -197,6 +210,9 @@ struct GMRoomView: View {
             }
             if let result = room.result {
                 ResultPanel(result: result)
+                if room.locationSharing?.retainLastPoint == true || (room.locationHistoryCount ?? 0) > 0 {
+                    Button("查看各轮共享位置", systemImage: "clock.arrow.circlepath") { page = .location }
+                }
                 settlement
             } else if room.status == .waiting {
                 preparation(readyIDs: readyIDs, showRoster: showRoster)
@@ -216,25 +232,27 @@ struct GMRoomView: View {
                             .disabled(session.busy || (action == .start && activePlayers <= room.ghostCount))
                         }
                         Spacer()
-                        Menu("邀请玩家", systemImage: "person.badge.plus") {
-                            if let invite = invitationText {
-                                Button("复制服务器地址和房间码") {
-                                    copyInvitation(invite, feedback: "已复制服务器地址和房间码。")
+                        if room.status == .waiting {
+                            Menu("邀请玩家", systemImage: "person.badge.plus") {
+                                if let invite = invitationText {
+                                    Button("复制服务器地址和房间码") {
+                                        copyInvitation(invite, feedback: "已复制服务器地址和房间码。")
+                                    }
+                                    ShareLink(item: invite) { Label("分享邀请文字", systemImage: "square.and.arrow.up") }
                                 }
-                                ShareLink(item: invite) { Label("分享邀请文字", systemImage: "square.and.arrow.up") }
-                            }
-                            Button("复制房间码") {
-                                copyInvitation(room.code, feedback: "已复制房间码。")
-                            }
-                            if let invite = inviteURL {
-                                Button("复制网页邀请链接") {
-                                    copyInvitation("https://insetext.com/ghost/#join=\(room.code)", feedback: "已复制网页邀请链接。")
+                                Button("复制房间码") {
+                                    copyInvitation(room.code, feedback: "已复制房间码。")
                                 }
-                                ShareLink(item: invite, message: Text("加入鬼抓人房间 \(room.code)")) {
-                                    Label("分享应用邀请链接", systemImage: "link")
+                                if let invite = inviteURL {
+                                    Button("复制网页邀请链接") {
+                                        copyInvitation("https://insetext.com/ghost/#join=\(room.code)", feedback: "已复制网页邀请链接。")
+                                    }
+                                    ShareLink(item: invite, message: Text("加入鬼抓人房间 \(room.code)")) {
+                                        Label("分享应用邀请链接", systemImage: "link")
+                                    }
                                 }
-                            }
-                        }.controlSize(.large)
+                            }.controlSize(.large)
+                        }
                     }
                     if room.status == .waiting, activePlayers <= room.ghostCount {
                         Text("当前有 \(activePlayers) 人，至少需要 \(room.ghostCount + 1) 人才能开始。")
@@ -307,6 +325,25 @@ struct GMRoomView: View {
                 Spacer()
                 ExportOpeningPreset(room: room)
             }
+            planShortcut
+            if published.count == expiredCount, room.planEvents?.contains(where: { ($0.taskCount ?? 0) > 0 }) == false {
+                Label("还没有可玩的任务。可先发布开场任务，或在计划中安排放题。", systemImage: "lightbulb")
+                    .font(.callout).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    @ViewBuilder private var planShortcut: some View {
+        if let events = room.planEvents, room.canConfigure {
+            HStack {
+                Button("比赛计划 · \(events.count) 个事件", systemImage: "calendar.badge.clock") { page = .plan }
+                if let next = events.first {
+                    let group = events.prefix { $0.minute == next.minute }
+                    Text(group.compactMap { GMEventKind(rawValue: $0.kind)?.label }.joined(separator: "、"))
+                    Spacer()
+                    GMPlanClock(event: next, room: room, receivedAt: session.receivedAt)
+                }
+            }
         }
     }
 
@@ -315,8 +352,9 @@ struct GMRoomView: View {
         if !sharing.enabled { return sharing.liveTracking == true ? "位置共享 · 仅主持人可见" : "位置共享已关闭" }
         return switch sharing.publicationMode {
         case "rounds": "分轮公开 · 每 \(sharing.intervalMinutes) 分钟"
-        case "manual": "全场共享 · 手动开启"
-        case "automatic": sharing.startsAt == nil ? "全场共享 · 比赛期间开放" : "全场共享 · 按时段开放"
+        case "manual": "位置共享 · 手动开启"
+        case "timetable": "共享时刻表 · \(sharing.scheduleMinutes?.count ?? 0) 个时刻"
+        case "automatic": sharing.startsAt == nil ? "位置共享 · 比赛期间开放" : "位置共享 · 按时段开放"
         default: "位置共享 · 队友和主持人"
         }
     }
@@ -362,18 +400,31 @@ struct GMRoomView: View {
     private var matchActions: some View {
         let captures = room.reviewItems.filter { $0.status == .pending && $0.kind == "capture" }
         let others = room.reviewItems.filter { $0.status == .pending && $0.kind != "capture" }
-        let soon = room.tasks.filter { $0.published && $0.expired != true &&
-            ($0.endsAt.flatMap(RoomSnapshot.date)?.timeIntervalSinceNow ?? .infinity) <= 300 }
+        let soon = room.tasks.filter(dueSoon)
         return Panel {
             SectionTitle("本局待处理")
+            planShortcut
             if !captures.isEmpty {
                 Button("抓捕待审 · \(captures.count) 条", systemImage: "flag") { showPendingReviews(.kind("capture")) }
                     .buttonStyle(.borderedProminent)
             }
             Button("其他待审 · \(others.count) 条") { showPendingReviews(.nonCapture) }
-            Button("5 分钟内截止 · \(soon.count) 项") { page = .tasks }
-            if room.locationSharing?.publicActive == true {
-                Button("全场位置共享中") { page = .location }
+            Button("5 分钟内截止 · \(soon.count) 项") {
+                taskFilter = ""
+                publication = "即将截止"
+                page = .tasks
+            }
+            if room.status == .active && room.locationSharing?.publicActive == true {
+                Button("加入实时地图", systemImage: "map") { showingLiveMap = true }
+            } else if room.status == .paused {
+                HStack {
+                    if room.locationSharing?.scheduleMinutes != nil {
+                        Button("修改名称与总时长", systemImage: "timer") { editingMatch = true }
+                    }
+                    Button("调整位置共享与时刻表", systemImage: "calendar.badge.clock") { selectedEditor = .location }
+                }
+                Text("暂停期间可编辑时刻表和共享名单，也可在下方管理玩家。")
+                    .font(.callout).foregroundStyle(.secondary)
             }
         }
     }
@@ -418,18 +469,32 @@ struct GMRoomView: View {
                     Picker("发布状态", selection: $publication) {
                         Text("全部").tag("全部")
                         Text("未发布").tag("未发布")
+                        if room.planVersion != nil { Text("已排期").tag("已排期") }
                         Text("已发布").tag("已发布")
+                        Text("即将截止").tag("即将截止")
                     }
                     .pickerStyle(.segmented)
-                    .frame(maxWidth: 245)
+                    .frame(maxWidth: 385)
                 }
                 Button("新建任务", systemImage: "plus") { selectedEditor = .task(nil) }
                     .buttonStyle(.borderedProminent).controlSize(.large).disabled(!room.canConfigure)
                 Text("已发布 \(room.tasks.filter(\.published).count) / \(room.tasks.count)")
                     .font(.subheadline).foregroundStyle(.secondary)
                 if room.connectedPlayerIds != nil && !batchTasks.isEmpty {
-                    Button("预览发布 · \(batchTasks.count) 项") { confirmBatch = true }
-                        .disabled(session.busy || !room.canConfigure)
+                    HStack {
+                        Button("立即发布 · \(batchTasks.count) 项…") { confirmBatch = true }
+                        if room.planVersion != nil {
+                            Button("安排放题…", systemImage: "calendar.badge.plus") {
+                                planDraft = GMPlanDraft(room: room, selected: Set(batchTasks.map(\.id)))
+                            }.disabled(batchTasks.contains { $0.releaseMinute != nil || $0.endsAt != nil })
+                        }
+                        Button("取消选择") { publishSelection.removeAll() }
+                    }.disabled(session.busy || !room.canConfigure || batchTasks.count > 100)
+                    if batchTasks.contains(where: { $0.releaseMinute != nil }) {
+                        Text("已排期的任务可在比赛计划中改期。立即发布会取消该任务原有的排期。").foregroundStyle(.secondary)
+                    } else if batchTasks.contains(where: { $0.endsAt != nil }) {
+                        Text("指定日历截止的任务需先改为限时或不限时，才能安排放题。").foregroundStyle(.secondary)
+                    }
                 }
             }
             if filteredTasks.isEmpty {
@@ -451,15 +516,22 @@ struct GMRoomView: View {
                         }
                         Spacer(minLength: 0)
                         VStack(alignment: .trailing, spacing: 8) {
-                            StatusPill(text: task.expired == true ? "已截止" : task.published ? "已发布" : "未发布")
+                            if !task.published, let minute = task.releaseMinute,
+                               let event = room.planEvents?.first(where: { $0.kind == "tasks" && $0.minute == minute }) {
+                                Button("第 \(minute) 分钟放题", systemImage: "calendar.badge.clock") {
+                                    planDraft = GMPlanDraft(room: room, event: event)
+                                }
+                            } else {
+                                StatusPill(text: task.expired == true ? "已截止" : task.published ? "已发布" : "未发布")
+                            }
                             Button("编辑任务") { selectedEditor = .task(task) }
                             Button("复制任务") { selectedEditor = .copyTask(task) }
                             if !task.published {
                                 if room.connectedPlayerIds != nil {
-                                    Toggle("选择发布", isOn: Binding(
+                                    Toggle("选择任务", isOn: Binding(
                                         get: { publishSelection.contains(task.id) },
                                         set: { if $0 { publishSelection.insert(task.id) } else { publishSelection.remove(task.id) } }
-                                    ))
+                                    )).disabled(!publishSelection.contains(task.id) && batchTasks.count >= 100)
                                 } else {
                                     Button("发布任务") {
                                         Task { await session.action("/tasks/\(task.id)/publish", success: "「\(task.title)」已发布。") }
@@ -491,13 +563,25 @@ struct GMRoomView: View {
         room.tasks.filter { !$0.published && $0.expired != true && publishSelection.contains($0.id) }
     }
 
+    private func dueSoon(_ task: GameTask) -> Bool {
+        guard task.published, task.expired != true, let end = task.endsAt.flatMap(RoomSnapshot.date),
+              let now = RoomSnapshot.date(room.pausedAt ?? room.serverNow) else { return false }
+        return end.timeIntervalSince(now) <= 300
+    }
+
     private var filteredTasks: [GameTask] {
         room.tasks.filter { task in
             let keyword = taskFilter.trimmed
             let matches = keyword.isEmpty || task.title.localizedStandardContains(keyword)
                 || task.categoryLabel.localizedStandardContains(keyword)
                 || task.tags?.contains { $0.localizedStandardContains(keyword) } == true
-            return matches && (publication == "全部" || task.published == (publication == "已发布"))
+            guard matches else { return false }
+            switch publication {
+            case "即将截止": return dueSoon(task)
+            case "已排期": return !task.published && task.releaseMinute != nil && room.canConfigure
+            case "全部": return true
+            default: return task.published == (publication == "已发布")
+            }
         }
     }
 
@@ -541,7 +625,7 @@ struct GMRoomView: View {
     }
 
     private func reviewKindOptions(in snapshot: RoomSnapshot) -> [(kind: String, label: String)] {
-        var labels = ["capture": "抓捕", "task": "任务", "purchase": "购卡", "score": "积分", "change": "玩家调整"]
+        var labels = ["capture": "抓捕", "task": "任务", "purchase": "购卡", "redeem": "用卡申请", "score": "积分", "change": "玩家调整"]
         for item in snapshot.reviewItems { labels[item.kind] = item.kindLabel }
         if case let .kind(kind) = reviewKind, labels[kind] == nil { labels[kind] = kind }
         return labels.map { (kind: $0.key, label: $0.value) }
@@ -607,79 +691,46 @@ struct GMRoomView: View {
 
     private var location: some View {
         Group {
-            Panel {
-                let sharing = room.locationSharing
-                StatusPill(text: sharing?.publicActive == true ? "全场共享进行中" : "全场共享未开启", symbol: "location")
-                if sharing?.enabled == true, sharing?.publicationMode != nil {
-                    if let sharing, sharing.publicationMode == "rounds" {
-                        Text("每 \(sharing.intervalMinutes) 分钟公开 1 分钟")
-                    }
-                    if let ids = sharing?.participantIds { Text("指定名单 · \(ids.count) 名玩家") }
-                    else { Text("房间内所有玩家均可加入") }
-                    if let start = sharing?.startsAt.flatMap(RoomSnapshot.date), start > .now {
-                        Text("将于 \(start.formatted()) 开启")
-                    }
-                    if let end = sharing?.endsAt.flatMap(RoomSnapshot.date), sharing?.publicActive == true {
-                        Text("将于 \(end.formatted()) 结束")
-                    }
-                    if let sharing, sharing.publicationMode == "manual", [.active, .paused].contains(room.status) {
-                        Button(sharing.publicActive == true ? "结束全场展示" : "开始全场展示") {
-                            Task {
-                                await session.action("/v2/location/settings", ["enabled": true,
-                                    "intervalMinutes": sharing.intervalMinutes, "publicationMode": "manual",
-                                    "publicActive": sharing.publicActive != true], success: "全场展示已更新。")
-                            }
-                        }.disabled(session.busy)
-                    }
-                }
-                Button("设置位置共享", systemImage: "gearshape") { selectedEditor = .location }
-                    .controlSize(.large).disabled(!room.canConfigure)
-                if sharing?.liveTracking == true, sharing?.publicActive == true {
-                    Toggle("加入位置共享", isOn: Binding(
-                        get: { room.liveLocationJoined == true },
-                        set: { enabled in
-                            Task {
-                                var request: [String: Any] = ["scope": "liveJoin", "enabled": enabled]
-                                if let id = room.liveWindowId { request["windowId"] = id }
-                                await session.action("/v2/location/consent", request)
-                            }
+            if room.canConfigure {
+                Panel {
+                    if let sharing = room.locationSharing, sharing.sharingDisabled != true {
+                        TimelineView(.periodic(from: .now, by: 1)) { tick in
+                            let expiry = room.liveMapExpiry(receivedAt: session.receivedAt)
+                            LiveLocationStatus(room: room, sharing: sharing, receivedAt: session.receivedAt,
+                                               expired: expiry.map { $0 <= tick.date } ?? false)
                         }
-                    )).disabled(session.busy)
-                    Text("加入后，每 5 秒向房间内两队玩家共享主持人的位置。").font(.callout)
-                } else if sharing?.liveTracking != true, sharing?.enabled == true, [.active, .paused].contains(room.status) {
-                    Button("共享一次当前位置", systemImage: "location.circle") {
-                        Task { await shareLocation() }
-                    }.controlSize(.large).disabled(locating || session.busy)
+                        if sharing.enabled {
+                            if let ids = sharing.participantIds { Text("指定名单 · \(ids.count) 名玩家") }
+                            else { Text("房间内所有玩家均可加入") }
+                            GMSharingControl(session: session, room: room, sharing: sharing)
+                        }
+                        if room.status == .active && (sharing.liveTracking == true || sharing.enabled) {
+                            Button("加入实时地图", systemImage: "map") { showingLiveMap = true }
+                                .controlSize(.large).buttonStyle(.borderedProminent)
+                            Text("查看已收到的位置。进入地图不会公开主持人的位置。")
+                                .font(.callout).foregroundStyle(.secondary)
+                        }
+                    } else {
+                        SectionTitle("位置共享已关闭")
+                    }
+                    if room.status == .active {
+                        Label("暂停后可编辑共享时刻表和玩家名单。", systemImage: "pause.circle")
+                            .font(.callout).foregroundStyle(.secondary)
+                    } else {
+                        Button("设置位置共享与时刻表", systemImage: "gearshape") { selectedEditor = .location }
+                            .controlSize(.large)
+                    }
                 }
-                if locating { ProgressView("正在获取位置…") }
-                if let locationError { Text(locationError).font(.callout).foregroundStyle(.secondary) }
             }
-            RoomLocationContent(room: room)
-        }
-    }
-
-    private func shareLocation() async {
-        locating = true
-        locationError = nil
-        defer { locating = false }
-        do { try await session.sendLocation(sampler.sample(), mode: "once") }
-        catch { locationError = error.localizedDescription }
-    }
-
-    private func shareLiveLocation() async {
-        let clock = ContinuousClock()
-        while !Task.isCancelled {
-            let next = clock.now + .seconds(5)
-            do {
-                let position = try await sampler.sample()
-                guard !Task.isCancelled else { return }
-                locationError = nil
-                await session.sendLocation(position, mode: "live")
-            } catch {
-                if !Task.isCancelled { locationError = error.localizedDescription }
+            if room.locationSharing?.retainLastPoint == true || (room.locationHistoryCount ?? 0) > 0 {
+                GMHistoryPanel(room: room, session: session).id(room.code)
+            } else if !room.canConfigure || room.locationSharing?.scheduleMinutes != nil {
+                Panel {
+                    Label("本局未开启按轮回看", systemImage: "clock.arrow.circlepath")
+                        .foregroundStyle(.secondary)
+                }
             }
-            do { try await clock.sleep(until: next) }
-            catch { return }
+            RoomLocationContent(room: room, showMap: false, receivedAt: session.receivedAt)
         }
     }
 
@@ -850,6 +901,7 @@ private struct ReviewSheet: View {
                     Text("\(item.kindLabel) · \(currentRoom.playerName(item.playerId))").font(.headline)
                     StatusPill(text: item.status.label)
                     if let target = item.targetId { Text("目标 · \(currentRoom.playerName(target))") }
+                    if item.status == .pending { decisionImpact }
                     if let score = item.delta { Text("积分变动 \(score.formatted(.number.sign(strategy: .always())))") }
                     if let previous = item.note, !previous.isEmpty { Text(previous) }
                     if evidenceChanged {
@@ -866,7 +918,7 @@ private struct ReviewSheet: View {
                             Text("审核说明最多 250 字。").font(.callout).foregroundStyle(.secondary)
                         }
                         HStack {
-                            Button(item.kind == "capture" ? "确认抓捕" : "通过", systemImage: "checkmark") {
+                            Button(approveTitle, systemImage: "checkmark") {
                                 if item.kind == "capture" {
                                     captureToConfirm = item
                                     confirm = true
@@ -901,12 +953,57 @@ private struct ReviewSheet: View {
         }
     }
 
-    private var mayApprove: Bool {
+    private var approveTitle: String {
+        switch item.kind {
+        case "capture": "确认抓捕"
+        case "redeem": "通过并核销 1 张"
+        case "purchase": "通过并扣分购卡"
+        default: "通过"
+        }
+    }
+
+    private var card: MarketCard? { currentRoom.cards?.first { $0.id == item.cardId } }
+    private var holder: Player? { currentRoom.players.first { $0.id == item.playerId } }
+    private var quantity: Int {
+        currentRoom.playerSettings?.first { $0.playerId == item.playerId }?
+            .inventory.first { $0.cardId == item.cardId }?.quantity ?? 0
+    }
+
+    @ViewBuilder private var decisionImpact: some View {
+        if item.kind == "redeem" {
+            if let card, !card.description.isEmpty { Text(card.description).foregroundStyle(.secondary) }
+            if mayApprove {
+                Label("核验后「\(card?.title ?? "卡片")」从 \(quantity) 张减为 \(quantity - 1) 张，积分不变。", systemImage: "ticket")
+            } else {
+                Label("玩家已离开、卡片不足或效果已变更，请核对后驳回。", systemImage: "exclamationmark.triangle")
+                    .foregroundStyle(.orange)
+            }
+        } else if item.kind == "purchase", let card, let holder {
+            Text("当前售价 \(card.price) 分 · 玩家现有 \(holder.score) 分")
+            if !mayApprove { Text("卡片已停售或积分不足。").foregroundStyle(.orange) }
+        } else if item.kind == "task", let task = currentRoom.tasks.first(where: { $0.id == item.taskId }) {
+            let reward = task.rewardCardId.map { "发放「\(currentRoom.cardName($0))」1 张" } ?? "奖励 \(task.points) 分"
+            Text("按当前任务配置\(reward)").foregroundStyle(.secondary)
+        }
+    }
+
+    private var reviewOpen: Bool {
         item.kind == "score" || [.active, .paused].contains(currentRoom.status) || (item.kind == "capture" && currentRoom.status == .settling)
     }
 
+    private var mayApprove: Bool {
+        guard reviewOpen else { return false }
+        if item.kind == "redeem" {
+            return holder?.active == true && quantity > 0 && card != nil && (card?.effect ?? "").isEmpty
+        }
+        if item.kind == "purchase", let card, let holder {
+            return card.status != .blocked && holder.score >= card.price && card.effect != "bonus3"
+        }
+        return true
+    }
+
     private var mayReject: Bool {
-        mayApprove && (item.kind != "score" || currentRoom.canConfigure)
+        reviewOpen && (item.kind != "score" || currentRoom.canConfigure)
     }
 
     private var nextPending: RoomReview? {

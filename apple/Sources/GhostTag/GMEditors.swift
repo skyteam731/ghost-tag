@@ -53,7 +53,7 @@ struct GMTaskEditor: View {
     private enum Deadline: String, CaseIterable, Identifiable {
         case none = "不限时"
         case absolute = "指定时刻"
-        case relative = "发布后计时"
+        case relative = "限时"
         var id: Self { self }
     }
 
@@ -62,6 +62,7 @@ struct GMTaskEditor: View {
     let room: RoomSnapshot
     let task: GameTask?
     let copying: Bool
+    @State private var openingVersion: String?
     @State private var title = ""
     @State private var prompt = ""
     @State private var category = "自定义"
@@ -89,6 +90,7 @@ struct GMTaskEditor: View {
         self.room = room
         self.task = task
         self.copying = copying
+        _openingVersion = State(initialValue: room.planVersion)
         guard let task else { return }
         _title = State(initialValue: copying ? String(task.title.prefix(76)) + "（副本）" : task.title)
         _prompt = State(initialValue: task.prompt)
@@ -175,13 +177,25 @@ struct GMTaskEditor: View {
                 }
                 .pickerStyle(.segmented)
                 if deadline == .absolute { DatePicker("截止时刻", selection: $date, displayedComponents: [.date, .hourAndMinute]) }
-                if deadline == .relative { integerField("发布后分钟数（1–720）", value: $minutes) }
+                if deadline == .relative {
+                    integerField("可用分钟数（1–720）", value: $minutes)
+                    Text(room.status == .waiting && room.supportsTaskWaves == true
+                         ? "赛前发布的任务从开赛时计时，赛中发布的任务从发布时计时。"
+                         : "从发布时计时，比赛暂停时冻结。")
+                        .font(.callout).foregroundStyle(.secondary)
+                }
                 if deadline != .none { Toggle("逾期应用区域处罚", isOn: $hasZone) }
                 if deadline != .none, hasZone { zoneFields }
             }
             Panel {
                 if let validationMessage { Text(validationMessage).font(.callout).foregroundStyle(.secondary) }
                 Toggle("向玩家发布", isOn: $published)
+                if !copying, task?.published == false, let minute = task?.releaseMinute {
+                    Label(published ? "立即发布将取消原定的第 \(minute) 分钟放题。" : "保留第 \(minute) 分钟的安排。若已公开题面，保存后玩家会看到改动。", systemImage: "calendar.badge.clock")
+                        .font(.callout).foregroundStyle(.secondary)
+                } else if !published && room.planVersion != nil {
+                    Text("保存后可在「比赛计划」中定时放题。").foregroundStyle(.secondary)
+                }
                 Button("保存任务", systemImage: "checkmark") { Task { await save() } }
                     .buttonStyle(.borderedProminent).controlSize(.large)
                     .disabled(validationMessage != nil || session.busy || session.room?.canConfigure == false)
@@ -207,6 +221,12 @@ struct GMTaskEditor: View {
     }
 
     private var validationMessage: String? {
+        if task != nil, !copying, openingVersion != session.room?.planVersion {
+            return "任务或计划已有变化，请重新打开核对后再保存。"
+        }
+        if !copying, task?.published == false, task?.releaseMinute != nil, !published, deadline == .absolute {
+            return "已排期的任务可选择限时或不限时。"
+        }
         if title.trimmed.isEmpty { return "请填写任务名称" }
         if title.trimmed.unicodeScalars.count > 80 { return "任务名称最多 80 字" }
         if !(1...24).contains(category.trimmed.unicodeScalars.count) { return "分类需填写 1 至 24 字" }
@@ -241,7 +261,10 @@ struct GMTaskEditor: View {
             "title": title.trimmed, "prompt": prompt.trimmed, "category": category.trimmed, "tags": tagList,
             "teamOnce": teamOnce, "points": rewardCard.isEmpty ? points : 0, "rewardCardId": rewardCard, "published": published
         ]
-        if let task, !copying { body["id"] = task.id }
+        if let task, !copying {
+            body["id"] = task.id
+            if let openingVersion { body["expectedPlanVersion"] = openingVersion }
+        }
         if estimatedMinutes > 0 || (!copying && task?.estimatedMinutes != nil) {
             body["estimatedMinutes"] = estimatedMinutes
         }
@@ -633,15 +656,38 @@ struct GMLocationSettings: View {
     @State private var endsAt: Date
     @State private var allPlayers: Bool
     @State private var selectedPlayers: Set<String>
+    @State private var scheduleMinutes: [Int]
+    @State private var audience: String
+    @State private var retainLastPoint: Bool
+    @State private var openingVersion: String?
+
+    private var current: RoomSnapshot { session.room ?? room }
+    private var supportsSchedule: Bool { current.locationSharing?.scheduleMinutes != nil }
+    private var canEdit: Bool { [.waiting, .paused].contains(current.status) }
+    private var valid: Bool {
+        guard canEdit, !session.busy, openingVersion == current.planVersion else { return false }
+        if !roomSharing || !enabled { return true }
+        switch publicationMode {
+        case "automatic": return !scheduled || endsAt > startsAt
+        case "timetable":
+            return supportsSchedule && !scheduleMinutes.isEmpty &&
+                scheduleMinutes.allSatisfy { $0 > 0 && $0 < current.durationMinutes }
+        default: return true
+        }
+    }
 
     init(session: GameSession, room: RoomSnapshot) {
         self.session = session
         self.room = room
+        _scheduleMinutes = State(initialValue: Set(room.locationSharing?.scheduleMinutes ?? []).sorted())
+        _openingVersion = State(initialValue: room.planVersion)
+        _audience = State(initialValue: room.locationSharing?.audienceRule ?? "all")
+        _retainLastPoint = State(initialValue: room.locationSharing?.retainLastPoint == true)
         _enabled = State(initialValue: room.locationSharing?.enabled == true)
-        _interval = State(initialValue: room.locationSharing?.intervalMinutes ?? 1)
+        _interval = State(initialValue: min(60, max(1, room.locationSharing?.intervalMinutes ?? 1)))
         _roomSharing = State(initialValue: room.locationSharing?.sharingDisabled != true)
         _publicationMode = State(initialValue: room.locationSharing?.publicationMode ?? "manual")
-        _scheduled = State(initialValue: room.locationSharing?.startsAt != nil)
+        _scheduled = State(initialValue: room.locationSharing?.publicationMode == "automatic" && room.locationSharing?.startsAt != nil)
         _startsAt = State(initialValue: room.locationSharing?.startsAt.flatMap(RoomSnapshot.date) ?? .now.addingTimeInterval(600))
         _endsAt = State(initialValue: room.locationSharing?.endsAt.flatMap(RoomSnapshot.date) ?? .now.addingTimeInterval(1800))
         _allPlayers = State(initialValue: room.locationSharing?.participantIds == nil)
@@ -654,17 +700,32 @@ struct GMLocationSettings: View {
                 Section("房间位置共享") {
                     Toggle("允许房间位置回传", isOn: $roomSharing)
                     if !roomSharing { Text("保存后会清除房间共享坐标和共享授权，独立区域核验不受影响。").font(.callout) }
-                    Toggle("启用全场共享", isOn: $enabled).disabled(!roomSharing)
+                    Toggle("启用公开共享", isOn: $enabled).disabled(!roomSharing)
+                    if roomSharing && !enabled {
+                        Text("仅开启自动回传的玩家向主持人发送位置。").font(.callout).foregroundStyle(.secondary)
+                    }
+                }
+                if supportsSchedule {
+                    Section("本局规则") {
+                        GMLocationRules(audience: $audience, retainLastPoint: $retainLastPoint, locked: current.status != .waiting)
+                    }
+                }
+                Section("公开计划") {
                     if room.locationSharing?.liveTracking != true {
                         Stepper("自动回传间隔 \(interval) 分钟", value: $interval, in: 1...60)
                     }
-                    Picker("全场共享方式", selection: $publicationMode) {
-                        Text("手动开始与结束").tag("manual")
+                    Picker("共享方式", selection: $publicationMode) {
+                        Text("手动").tag("manual")
                         Text("自动展示").tag("automatic")
                         Text("分轮公开").tag("rounds")
+                        if supportsSchedule { Text("时刻表").tag("timetable") }
                     }.pickerStyle(.segmented)
                     .onChange(of: publicationMode) { mode in
                         if mode == "rounds", ![5,10,20,30].contains(interval) { interval = room.durationMinutes <= 30 ? 5 : 20 }
+                    }
+                    if publicationMode == "timetable" {
+                        GMLocationSchedule(minutes: $scheduleMinutes, duration: current.durationMinutes,
+                            elapsedSeconds: current.status == .waiting ? 0 : max(0, current.durationMinutes * 60 - current.remainingSeconds))
                     }
                     if publicationMode == "rounds" {
                         Picker("公开间隔", selection: $interval) {
@@ -682,13 +743,13 @@ struct GMLocationSettings: View {
                             DatePicker("结束时间", selection: $endsAt)
                         }
                     }
-                    Text("全场共享期间，已加入的人每 5 秒更新位置。其他时段，开启自动共享的玩家每 30 秒只向主持人回传。")
+                    Text("加入本轮后约每 5 秒更新位置。其他时段，开启自动共享的玩家约每 30 秒只向主持人回传。")
                         .font(.callout).foregroundStyle(.secondary)
-                }
-                Section("本次共享名单") {
+                }.disabled(!roomSharing || !enabled)
+                Section("共享名单") {
                     Toggle("允许房间内所有玩家加入", isOn: $allPlayers)
                     if !allPlayers {
-                        ForEach((session.room ?? room).players.filter(\.active)) { player in
+                        ForEach(current.players.filter(\.active)) { player in
                             Toggle("\(player.nickname) · \(player.role.label)", isOn: Binding(
                                 get: { selectedPlayers.contains(player.id) },
                                 set: { enabled in
@@ -698,39 +759,51 @@ struct GMLocationSettings: View {
                             ))
                         }
                     }
-                    Text("名单控制谁能上报给全房。玩家仍需主动加入或已开启自动共享，GM 的位置由 GM 自己选择是否共享。")
+                    Text("名单只决定谁可以加入。玩家仍需主动加入或已开启自动共享，主持人自行决定是否共享。")
                         .font(.callout).foregroundStyle(.secondary)
                 }
                 SessionFeedback(session: session)
-            }.formStyle(.grouped)
+            }.formStyle(.grouped).disabled(!canEdit || session.busy)
             HStack {
+                if !canEdit { Text("请在开赛前或暂停时调整设置。").foregroundStyle(.secondary) }
+                else if openingVersion != current.planVersion {
+                    Text("比赛计划已更新，请重新打开设置核对。").foregroundStyle(.orange)
+                }
+                Spacer()
                 Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
                 Button("保存") {
                     Task {
+                        guard valid else { return }
                         var payload: [String: Any] = ["enabled": roomSharing && enabled, "sharingDisabled": !roomSharing, "intervalMinutes": interval,
-                            "publicationMode": publicationMode,
-                            "publicActive": room.locationSharing?.publicationMode == "manual" && room.locationSharing?.publicActive == true]
-                        if (session.room ?? room).liveLocationEligible != nil {
+                            "publicationMode": roomSharing && enabled ? publicationMode : "manual",
+                            "publicActive": publicationMode == "manual" && current.locationSharing?.publicationMode == "manual" && current.locationSharing?.publicActive == true]
+                        if supportsSchedule {
+                            payload["scheduleMinutes"] = roomSharing && enabled && publicationMode == "timetable" ? scheduleMinutes : []
+                            payload["audienceRule"] = current.status == .waiting ? audience : current.locationSharing?.audienceRule ?? "all"
+                            payload["retainLastPoint"] = current.status == .waiting ? retainLastPoint : current.locationSharing?.retainLastPoint == true
+                        }
+                        if current.liveLocationEligible != nil {
                             if allPlayers { payload["allPlayers"] = true }
                             else {
-                                let activeIDs = Set((session.room ?? room).players.filter(\.active).map(\.id))
+                                let activeIDs = Set(current.players.filter(\.active).map(\.id))
                                 payload["participantIds"] = selectedPlayers.intersection(activeIDs).sorted()
                             }
                         }
-                        if roomSharing, publicationMode == "automatic", scheduled, room.locationSharing?.liveTracking == true {
+                        if roomSharing, enabled, publicationMode == "automatic", scheduled, room.locationSharing?.liveTracking == true {
                             let formatter = ISO8601DateFormatter()
                             payload["startsAt"] = formatter.string(from: startsAt)
                             payload["endsAt"] = formatter.string(from: endsAt)
                         }
+                        if let openingVersion { payload["expectedPlanVersion"] = openingVersion }
                         if await session.action("/v2/location/settings", payload,
                                                 success: "位置共享设置已保存。") {
                             dismiss()
                         }
                     }
                 }.buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
-                    .disabled(session.busy || !room.canConfigure || (roomSharing && publicationMode == "automatic" && scheduled && endsAt <= startsAt))
+                    .disabled(!valid)
             }.padding()
-        }.frame(width: 530, height: 550)
+        }.frame(width: 565, height: 620).interactiveDismissDisabled(session.busy)
     }
 }
 

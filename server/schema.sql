@@ -53,3 +53,29 @@ CREATE TABLE IF NOT EXISTS room_media_chunks (
 	PRIMARY KEY (room_code,id,part),
 	FOREIGN KEY (room_code,id) REFERENCES room_media(room_code,id) ON DELETE CASCADE
 );
+
+-- Released points are never part of match reports or player snapshots.
+CREATE TABLE IF NOT EXISTS location_rounds (
+    room_code text NOT NULL REFERENCES rooms(code) ON DELETE CASCADE,
+    started_at timestamptz NOT NULL,
+    record jsonb NOT NULL,
+    PRIMARY KEY (room_code, started_at)
+);
+
+CREATE TABLE IF NOT EXISTS match_reports (
+    id text PRIMARY KEY DEFAULT gen_random_uuid()::text,
+    room_code text NOT NULL UNIQUE,
+    finished_at timestamptz NOT NULL,
+    report jsonb NOT NULL
+);
+CREATE TABLE IF NOT EXISTS archive_keys (
+    id uuid PRIMARY KEY,
+    name text NOT NULL,
+    digest bytea UNIQUE NOT NULL CHECK (octet_length(digest)=32),
+    match_ids text[] NOT NULL,
+    revoked boolean NOT NULL DEFAULT false
+);
+CREATE TABLE IF NOT EXISTS owner_nonces (
+    nonce uuid PRIMARY KEY,
+    expires_at timestamptz NOT NULL
+);

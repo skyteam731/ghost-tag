@@ -74,6 +74,40 @@ enum ReviewStatus: String, Decodable {
     }
 }
 
+struct TaskWave: Decodable, Equatable {
+    let minute: Int
+    let count: Int
+    let inSeconds: Int
+}
+
+struct PlanEvent: Codable, Identifiable, Equatable {
+    let kind: String
+    let minute: Int
+    let inSeconds: Int
+    let startsAt: String?
+    let title: String?
+    let note: String?
+    let taskCount: Int?
+    let details: [PlanTaskPreview]?
+    var showNote: Bool? = nil
+    var showDetails: Bool? = nil
+
+    var id: String { "\(minute)-\(kind)" }
+}
+
+struct PlanTaskPreview: Codable, Equatable {
+    let title: String
+    let category: String
+    let prompt: String
+    let points: Int
+    let estimatedMinutes: Int?
+    let durationMinutes: Int?
+    let rewardCardTitle: String?
+    let teamOnce: Bool?
+
+    var categoryLabel: String { GameTask.categoryLabel(for: category) }
+}
+
 struct RoomSnapshot: Decodable {
     let code: String
     let name: String
@@ -101,12 +135,24 @@ struct RoomSnapshot: Decodable {
     let skipSharePending: Bool?
     let skipShareActive: Bool?
     let stayUntil: String?
+    let stayRemainingSeconds: Int?
+    let pausedAt: String?
+    let nextWave: TaskWave?
+    let planEvents: [PlanEvent]?
+    let planVersion: String?
+    let manualCardReview: Bool?
+    let canEndAutomaticWindow: Bool?
+    let supportsTaskWaves: Bool?
     let locationSharing: LocationSettings?
     let publicLocationConsent: Bool?
     let liveWindowId: String?
     let liveAutoConsent: Bool?
     let liveLocationJoined: Bool?
     let liveLocationEligible: Bool?
+    let canViewLive: Bool?
+    let historyConsent: Bool?
+    let locationHistoryCount: Int?
+    let historyExpiresAt: String?
     let connectedPlayerIds: [String]?
     let readyPlayerIds: [String]?
     let locationConsent: Bool?
@@ -180,6 +226,7 @@ struct Scores: Decodable {
 }
 
 struct GameTask: Decodable, Identifiable, Hashable {
+    let releaseMinute: Int?
     let teamOnce: Bool?
     let teamTaken: Bool?
     let id: String
@@ -200,7 +247,9 @@ struct GameTask: Decodable, Identifiable, Hashable {
     let hintAvailable: Bool?
     let hint: String?
 
-    var categoryLabel: String {
+    var categoryLabel: String { Self.categoryLabel(for: category) }
+
+    static func categoryLabel(for category: String) -> String {
         ["quiz": "问答", "photo": "拍照", "action": "挑战"][category] ?? category
     }
 }
@@ -263,11 +312,11 @@ struct RoomReview: Decodable, Identifiable {
     var revision: Int? = nil
 
     var kindLabel: String {
-        ["task": "任务", "capture": "抓捕", "purchase": "购卡", "score": "积分", "change": "玩家调整"][kind] ?? kind
+        ["task": "任务", "capture": "抓捕", "purchase": "购卡", "redeem": "用卡申请", "score": "积分", "change": "玩家调整"][kind] ?? kind
     }
 
     var isEditable: Bool {
-        ["task", "capture", "purchase"].contains(kind) && [.draft, .pending, .rejected].contains(status)
+        ["task", "capture", "purchase", "redeem"].contains(kind) && [.draft, .pending, .rejected].contains(status)
     }
 }
 
@@ -280,7 +329,23 @@ struct RoomTodo: Decodable, Identifiable {
     let priority: Int
 }
 
+struct LocationHistoryReply: Decodable {
+    let locationHistory: [LocationHistoryRound]
+    let historyExpiresAt: String?
+}
+
+struct LocationHistoryRound: Decodable, Identifiable {
+    let id: String
+    let startedAt: String
+    let endedAt: String
+    let positions: [SharedPosition]
+}
+
 struct LocationSettings: Decodable {
+    let scheduleMinutes: [Int]?
+    let nextInSeconds: Int?
+    let audienceRule: String?
+    let retainLastPoint: Bool?
     let sharingDisabled: Bool?
     let enabled: Bool
     let intervalMinutes: Int
@@ -339,7 +404,8 @@ struct ZonePenalty: Decodable, Identifiable {
     let effect: ZoneEffect
 
     var statusLabel: String {
-        ["active": "进行中", "applied": "已执行", "cancelled": "已取消", "cleared": "已通过", "expired": "已结束"][status] ?? status
+        ["active": "进行中", "applied": "已执行", "cancelled": "已取消", "cleared": "已通过", "expired": "已结束",
+         "violated": "已越界", "complete": "已完成", "unverified": "无法核实"][status] ?? status
     }
 }
 
@@ -406,7 +472,10 @@ struct JoinResponse: Decodable {
 }
 
 struct CodeResponse: Decodable { let code: String }
-struct APIEnvelope: Decodable { let ok: Bool }
+struct APIEnvelope: Decodable {
+    let ok: Bool
+    let accepted: Bool?
+}
 struct RoomEvent: Decodable { let revision: Int }
 struct APIErrorBody: Decodable {
     struct Payload: Decodable {

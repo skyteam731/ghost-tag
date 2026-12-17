@@ -63,11 +63,11 @@ internal data class MarketCard(
 internal data class Review(val id: String, val kind: String, val status: String, val title: String, val note: String?, val taskId: String?,
     val targetId: String?, val cardId: String?, val answer: String?, val hasPhoto: Boolean, val delta: Int)
 internal data class Todo(val id: String, val kind: String, val title: String, val detail: String, val targetId: String?, val priority: Int)
-internal data class Position(val playerId: String, val nickname: String, val latitude: Double, val longitude: Double, val accuracy: Double, val updatedAt: Instant?)
+internal data class Position(val playerId: String, val nickname: String, val latitude: Double, val longitude: Double, val accuracy: Double, val updatedAt: Instant?, val mode: String? = null)
 internal data class ZonePenalty(val id: String, val taskId: String, val status: String, val endsAt: Instant?, val latitude: Double,
     val longitude: Double, val radiusMeters: Int)
 internal enum class PublicationMode {
-    MANUAL, AUTOMATIC, ROUNDS;
+    MANUAL, AUTOMATIC, ROUNDS, TIMETABLE;
 
     companion object {
         fun parse(value: String?) = entries.firstOrNull { it.name.equals(value, ignoreCase = true) }
@@ -81,11 +81,46 @@ internal data class LocationSharing(
     val liveTracking: Boolean,
     val startsAt: Instant?,
     val endsAt: Instant?,
-    val sharingDisabled: Boolean = false
+    val sharingDisabled: Boolean = false,
+    val scheduleMinutes: List<Int> = emptyList(),
+    val nextInSeconds: Int? = null,
+    val audienceRule: String = "all",
+    val retainLastPoint: Boolean = false
 )
 internal data class Submission(val id: String, val taskId: String, val playerId: String, val status: String, val answer: String?, val hasPhoto: Boolean, val note: String?)
 internal data class Capture(val id: String, val ghostId: String, val targetId: String, val status: String, val note: String?)
 internal data class GameResult(val reason: String, val winner: String, val captureId: String?)
+internal data class TaskWave(val minute: Int, val count: Int, val inSeconds: Int)
+
+internal enum class PlanKind(val wireValue: String, val label: String) {
+    TASKS("tasks", "任务发布"), LOCATION("location", "位置共享"), NOTICE("notice", "公告");
+
+    companion object {
+        fun parse(value: String) = entries.firstOrNull { it.wireValue == value }
+    }
+}
+
+internal data class PlannedTask(
+    val title: String,
+    val category: String,
+    val prompt: String,
+    val points: Int,
+    val estimatedMinutes: Int?,
+    val durationMinutes: Int?,
+    val rewardCardTitle: String?,
+    val teamOnce: Boolean
+)
+
+internal data class PlanEvent(
+    val kind: PlanKind,
+    val minute: Int,
+    val inSeconds: Int,
+    val startsAt: Instant? = null,
+    val title: String? = null,
+    val note: String? = null,
+    val taskCount: Int? = null,
+    val details: List<PlannedTask> = emptyList()
+)
 
 internal data class Room(
     val code: String,
@@ -122,7 +157,14 @@ internal data class Room(
     val liveWindowId: String? = null,
     val skipSharePending: Boolean = false,
     val skipShareActive: Boolean = false,
-    val stayUntil: Instant? = null
+    val stayUntil: Instant? = null,
+    val canViewLive: Boolean? = null,
+    val historyConsent: Boolean = false,
+    val nextWave: TaskWave? = null,
+    val manualCardReview: Boolean = false,
+    val stayRemainingSeconds: Int? = null,
+    val pausedAt: Instant? = null,
+    val planEvents: List<PlanEvent>? = null
 )
 
 internal class ApiError(val status: Int, val code: String, message: String) : IOException(message)
@@ -142,6 +184,11 @@ internal fun serverOrigin(input: String): String {
 internal sealed interface FeedEvent {
     data object Connected : FeedEvent
     data object Changed : FeedEvent
+}
+
+internal fun JSONObject.mutationAccepted(): Boolean {
+    if (!getBoolean("ok")) throw JSONException("Expected mutation acknowledgement")
+    return !has("accepted") || getBoolean("accepted")
 }
 
 internal class RoomApi {
@@ -167,10 +214,8 @@ internal class RoomApi {
     suspend fun room(session: Session): Room =
         request(Request.Builder().url(roomUrl(session.host, session.code)).authorized(session).build()).toRoom()
 
-    suspend fun mutate(session: Session, path: List<String>, body: JSONObject, key: String) {
-        val reply = post(roomUrl(session.host, session.code, *path.toTypedArray()), session, key, body)
-        if (!reply.getBoolean("ok")) throw JSONException("Expected mutation acknowledgement")
-    }
+    suspend fun mutate(session: Session, path: List<String>, body: JSONObject, key: String): Boolean =
+        post(roomUrl(session.host, session.code, *path.toTypedArray()), session, key, body).mutationAccepted()
 
     suspend fun reviewPhoto(session: Session, id: String): ByteArray =
         fetchBinary(session, listOf("v2", "reviews", id, "photo")) { response ->
@@ -342,7 +387,7 @@ internal fun JSONObject.toRoom(): Room {
         },
         positions = if (sharingDisabled) emptyList() else optJSONArray("positions").objects {
             Position(it.getString("playerId"), it.getString("nickname"), it.getDouble("latitude"),
-                it.getDouble("longitude"), it.getDouble("accuracy"), it.instant("updatedAt"))
+                it.getDouble("longitude"), it.getDouble("accuracy"), it.instant("updatedAt"), it.nullableString("mode"))
         },
         penalties = optJSONArray("penalties").objects {
             ZonePenalty(it.getString("id"), it.getString("taskId"), it.getString("status"), it.instant("endsAt"),
@@ -357,7 +402,13 @@ internal fun JSONObject.toRoom(): Room {
                 liveTracking = it?.optBoolean("liveTracking") ?: false,
                 startsAt = it?.instant("startsAt"),
                 endsAt = it?.instant("endsAt"),
-                sharingDisabled = sharingDisabled
+                sharingDisabled = sharingDisabled,
+                scheduleMinutes = it?.optJSONArray("scheduleMinutes")?.let { times ->
+                    List(times.length()) { index -> times.optInt(index, -1) }.filter { minute -> minute >= 0 }
+                }.orEmpty(),
+                nextInSeconds = it?.optInt("nextInSeconds", -1)?.takeIf { seconds -> seconds >= 0 },
+                audienceRule = it?.nullableString("audienceRule") ?: "all",
+                retainLastPoint = it?.optBoolean("retainLastPoint") == true
             )
         },
         locationConsent = optBoolean("locationConsent"),
@@ -370,7 +421,44 @@ internal fun JSONObject.toRoom(): Room {
         liveWindowId = nullableString("liveWindowId"),
         skipSharePending = optBoolean("skipSharePending"),
         skipShareActive = optBoolean("skipShareActive"),
-        stayUntil = instant("stayUntil")
+        stayUntil = instant("stayUntil"),
+        canViewLive = if (isNull("canViewLive")) null else optBoolean("canViewLive"),
+        historyConsent = optBoolean("historyConsent"),
+        nextWave = optJSONObject("nextWave")?.let {
+            val minute = it.optInt("minute", -1)
+            val count = it.optInt("count", -1)
+            val inSeconds = it.optInt("inSeconds", -1)
+            if (minute >= 0 && count > 0 && inSeconds >= 0) TaskWave(minute, count, inSeconds) else null
+        },
+        manualCardReview = optBoolean("manualCardReview"),
+        stayRemainingSeconds = optInt("stayRemainingSeconds", -1).takeIf { it >= 0 },
+        pausedAt = instant("pausedAt"),
+        planEvents = if (has("planEvents")) optJSONArray("planEvents").planObjects(JSONObject::toPlanEvent) else null
+    )
+}
+
+private fun JSONObject.toPlanEvent(): PlanEvent? {
+    val kind = PlanKind.parse(optString("kind")) ?: return null
+    val minute = optInt("minute", -1)
+    val inSeconds = optInt("inSeconds", -1)
+    if (minute < 0 || inSeconds < 0) return null
+    return PlanEvent(
+        kind, minute, inSeconds, instant("startsAt"),
+        nullableString("title"), nullableString("note"),
+        optInt("taskCount", -1).takeIf { it >= 0 },
+        if (kind == PlanKind.TASKS) optJSONArray("details").planObjects(JSONObject::toPlannedTask) else emptyList()
+    )
+}
+
+private fun JSONObject.toPlannedTask(): PlannedTask? {
+    val title = (opt("title") as? String)?.takeIf(String::isNotBlank) ?: return null
+    val prompt = opt("prompt") as? String ?: return null
+    val points = optInt("points", Int.MIN_VALUE).takeUnless { it == Int.MIN_VALUE } ?: return null
+    return PlannedTask(
+        title, optString("category"), prompt, points,
+        optInt("estimatedMinutes").takeIf { it > 0 },
+        optInt("durationMinutes").takeIf { it > 0 },
+        nullableString("rewardCardTitle"), optBoolean("teamOnce")
     )
 }
 
@@ -387,3 +475,6 @@ private fun JSONArray?.strings(): List<String> =
 
 private fun <T> JSONArray?.objects(transform: (JSONObject) -> T): List<T> =
     if (this == null) emptyList() else List(length()) { transform(getJSONObject(it)) }
+
+private fun <T : Any> JSONArray?.planObjects(transform: (JSONObject) -> T?): List<T> =
+    if (this == null) emptyList() else (0 until length()).mapNotNull { optJSONObject(it)?.let(transform) }

@@ -11,8 +11,8 @@ android {
         applicationId = "com.ghosttag.client"
         minSdk = 31
         targetSdk = 35
-        versionCode = 10
-        versionName = "0.2.8"
+        versionCode = 13
+        versionName = "0.3.0"
     }
     buildTypes {
         debug { applicationIdSuffix = ".debug"; versionNameSuffix = "-debug" }

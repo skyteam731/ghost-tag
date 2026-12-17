@@ -31,6 +31,8 @@ services:
       PGSSLMODE: disable
       GM_SECRET: "${GM_SECRET:?Set GM_SECRET}"
       PLAYER_TOKEN_SECRET: "${PLAYER_TOKEN_SECRET:?Set PLAYER_TOKEN_SECRET}"
+      GHOST_OWNER_ID: "${GHOST_OWNER_ID:-}"
+      GHOST_OWNER_PUBLIC_KEY: "${GHOST_OWNER_PUBLIC_KEY:-}"
       TRUST_LOCAL_PROXY: "1"
     networks: [database, gateway]
 

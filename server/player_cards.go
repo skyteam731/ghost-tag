@@ -10,6 +10,35 @@ const (
 	cardUsed      = "used"
 )
 
+func (c marketplaceCard) effectName() string {
+	if c.Effect == nil {
+		return ""
+	}
+	return *c.Effect
+}
+
+func (g *room) hasPendingRedemption(playerID, cardID, except string) bool {
+	for id, r := range g.Reviews {
+		if id != except && r.Kind == "redeem" && r.Status == pending && r.PlayerID == playerID && r.CardID == cardID {
+			return true
+		}
+	}
+	return false
+}
+
+// A request is not a reservation. Approval rechecks ownership while the
+// room row is locked. It never runs automatic effects or changes the score.
+func (g *room) redeemable(playerID, cardID string) error {
+	card, ok := g.Shop[cardID]
+	if !ok || card.effectName() != "" {
+		return invalid("请选择需要主持人核验的卡片。")
+	}
+	if p := g.findPlayer(playerID); p == nil || !p.Active || g.Inventory[playerID][cardID] < 1 {
+		return failure(409, "card_unavailable", "玩家已退出或已没有这张卡，无法核销。")
+	}
+	return nil
+}
+
 func (g *room) inventoryFor(playerID string, includeUsed bool) []inventoryItem {
 	available := g.Inventory[playerID]
 	var used map[string]int
@@ -55,6 +84,9 @@ func (g *room) managePlayerCard(playerID, note string, in playerChange) error {
 	}
 	if cityEffect(card) != "" && (in.CardOperation == "use" || in.CardOperation == "restore") {
 		return invalid("效果卡需单独发动，不能用恢复库存撤销已生效的结果。")
+	}
+	if in.CardOperation == "use" && g.hasPendingRedemption(playerID, card.ID, "") {
+		return failure(409, "redemption_pending", "已有用卡申请，请在审核页核验，避免重复扣卡。")
 	}
 	available := g.Inventory[playerID][card.ID]
 	used := g.UsedInventory[playerID][card.ID]

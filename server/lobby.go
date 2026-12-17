@@ -10,9 +10,12 @@ import (
 
 // A preset is configuration only. No identity, grant, clock or location sample is portable.
 type openingPreset struct {
-	Version      int      `json:"version"`
-	TaskIDs      []string `json:"taskIds"`
-	LocationMode string   `json:"locationMode"`
+	ScheduleMinutes []int    `json:"scheduleMinutes,omitempty"`
+	AudienceRule    string   `json:"audienceRule,omitempty"`
+	RetainLastPoint *bool    `json:"retainLastPoint,omitempty"`
+	Version         int      `json:"version"`
+	TaskIDs         []string `json:"taskIds"`
+	LocationMode    string   `json:"locationMode"`
 }
 
 func (p *openingPreset) validate(rules int, catalog map[string]task) error {
@@ -26,9 +29,12 @@ func (p *openingPreset) validate(rules int, catalog map[string]task) error {
 		return invalid("预设需包含任务列表，最多 52 张。")
 	}
 	switch p.LocationMode {
-	case "off", "automatic", "manual":
+	case "off", "automatic", "manual", "timetable":
 	default:
 		return invalid("请选择有效的位置共享方式。")
+	}
+	if err := validateSchedule(p.LocationMode, p.ScheduleMinutes, 720, p.AudienceRule); err != nil {
+		return err
 	}
 	seen := make(map[string]bool, len(p.TaskIDs))
 	for i, id := range p.TaskIDs {
@@ -52,7 +58,7 @@ func (p *openingPreset) apply(g *room) {
 	if disabled {
 		mode = "manual"
 	}
-	g.LocationSharing = locationSettings{Enabled: !disabled, IntervalMinutes: 1, PublicationMode: mode, SharingDisabled: &disabled}
+	g.LocationSharing = locationSettings{AudienceRule: p.AudienceRule, RetainLastPoint: p.RetainLastPoint, ScheduleMinutes: p.ScheduleMinutes, Enabled: !disabled, IntervalMinutes: 1, PublicationMode: mode, SharingDisabled: &disabled}
 }
 
 type readyInput struct {

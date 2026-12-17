@@ -15,6 +15,11 @@ struct GhostTagApp: App {
                 .frame(minWidth: 820, minHeight: 560)
         }
         .defaultSize(width: 1050, height: 720)
+        Window("云端赛报与个人密钥", id: "archives") {
+            ArchiveCenter(initialHost: session.saved?.host ?? session.lastHost)
+                .frame(minWidth: 760, minHeight: 530)
+        }
+        .defaultSize(width: 880, height: 620)
         #else
         WindowGroup { RootView(session: session) }
         #endif
@@ -25,6 +30,9 @@ struct RootView: View {
     @ObservedObject var session: GameSession
     @Environment(\.scenePhase) private var scenePhase
     @State private var previousRoom: RoomSnapshot?
+    #if os(macOS)
+    @Environment(\.openWindow) private var openWindow
+    #endif
     #if os(iOS)
     @State private var invitation: PlayerInvitation?
     @State private var inviteMessage: String?
@@ -48,6 +56,13 @@ struct RootView: View {
                 #endif
             }
         }
+        #if os(macOS)
+        .toolbar {
+            Button { openWindow(id: "archives") } label: {
+                Label("云端赛报与密钥", systemImage: "archivebox")
+            }
+        }
+        #endif
         .task {
             RoomNotificationPresenter.shared.enablePresentation()
             await session.restore()
@@ -139,6 +154,7 @@ struct ConnectionView: View {
     @State private var showServer = false
     #if os(macOS)
     @State private var preset: OpeningPreset?
+    @State private var useOwner = false
     #endif
 
     var body: some View {
@@ -186,8 +202,14 @@ struct ConnectionView: View {
             .pickerStyle(.segmented)
             .disabled(session.busy)
             commonHost
-            VStack(alignment: .leading, spacing: 4) {
-                Text("主持密钥").font(.subheadline.weight(.medium))
+            Picker("主持身份", selection: $useOwner) {
+                Text("主持密钥").tag(false)
+                Text("本机管理员").tag(true)
+            }.pickerStyle(.segmented).disabled(session.busy)
+            if useOwner {
+                Text("使用本机钥匙串签名。首次绑定请打开工具栏的「云端赛报与密钥」。")
+                    .font(.callout).foregroundStyle(.secondary)
+            } else {
                 SecureField("输入主持密钥", text: $secret)
                     .textFieldStyle(.roundedBorder).accessibilityLabel("主持密钥")
             }
@@ -202,20 +224,27 @@ struct ConnectionView: View {
             }
             SessionFeedback(session: session)
             Button(create ? "创建房间" : "打开房间") {
+                let address = host
                 Task {
-                    if create {
-                        await session.create(host: host, secret: secret, name: name, minutes: minutes, ghosts: ghosts,
-                                             preset: preset?.payload)
+                    var token = secret
+                    if useOwner {
+                        guard let issued = await session.ownerHostingTicket(host: address) else { return }
+                        token = issued
                     }
-                    else { await session.open(host: host, code: code, secret: secret) }
+                    if create {
+                        await session.create(host: address, secret: token, name: name, minutes: minutes, ghosts: ghosts,
+                                             preset: preset?.payload, usesOwner: useOwner)
+                    }
+                    else { await session.open(host: address, code: code, secret: token, usesOwner: useOwner) }
                 }
             }
             .keyboardShortcut(.defaultAction)
             .buttonStyle(.borderedProminent)
             .controlSize(.large)
-            .disabled(session.busy || host.trimmed.isEmpty || secret.trimmed.isEmpty
+            .disabled(session.busy || host.trimmed.isEmpty || (!useOwner && secret.trimmed.isEmpty)
                       || (create ? name.trimmed.isEmpty || name.trimmed.unicodeScalars.count > 60
-                          || !(1...720).contains(minutes) || !(1...49).contains(ghosts) : code.trimmed.isEmpty))
+                          || !(1...720).contains(minutes) || !(1...49).contains(ghosts)
+                          || preset?.hasValidSchedule(for: minutes) == false : code.trimmed.isEmpty))
         }
     }
 

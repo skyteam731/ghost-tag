@@ -297,6 +297,7 @@ struct PlayerRow: View {
 struct TaskCardText: View {
     let task: GameTask
     var reward: String? = nil
+    var pausedDeadlineSeconds: Int? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -310,7 +311,10 @@ struct TaskCardText: View {
             Text(task.prompt).fixedSize(horizontal: false, vertical: true)
             if let tags = task.tags, !tags.isEmpty { Text(tags.joined(separator: " · ")).font(.callout).foregroundStyle(.secondary) }
             if let reward { Label(reward, systemImage: "gift").font(.callout) }
-            if let endsAt = task.endsAt.flatMap(RoomSnapshot.date) {
+            if let seconds = pausedDeadlineSeconds {
+                Label("截止计时已暂停 · 剩 \(seconds / 60) 分 \(seconds % 60) 秒", systemImage: "pause.circle")
+                    .font(.callout).foregroundStyle(.secondary)
+            } else if let endsAt = task.endsAt.flatMap(RoomSnapshot.date) {
                 Label { Text("截止 \(endsAt.formatted(date: .abbreviated, time: .shortened))") } icon: { Image(systemName: "clock") }
                     .font(.callout).foregroundStyle(.secondary)
             } else if let minutes = task.durationMinutes, minutes > 0 {

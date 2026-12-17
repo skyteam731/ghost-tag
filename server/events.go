@@ -11,14 +11,20 @@ import (
 
 type eventHub struct {
 	mu       sync.Mutex
-	rooms    map[string]map[chan int]struct{}
+	rooms    map[string]map[chan int]string
 	presence map[string]map[string]int
 	slots    chan struct{}
 	done     <-chan struct{}
+	live     map[string]*liveSignal
+}
+
+type liveSignal struct {
+	revision int
+	timer    *time.Timer
 }
 
 func newHub(done <-chan struct{}) *eventHub {
-	return &eventHub{rooms: make(map[string]map[chan int]struct{}), presence: make(map[string]map[string]int), slots: make(chan struct{}, 300), done: done}
+	return &eventHub{rooms: make(map[string]map[chan int]string), presence: make(map[string]map[string]int), slots: make(chan struct{}, 300), done: done, live: make(map[string]*liveSignal)}
 }
 
 func (h *eventHub) connect(code, id string) func() {
@@ -51,28 +57,84 @@ func (h *eventHub) connected(code string) []string {
 	return ids
 }
 
-func (h *eventHub) listen(code string) (chan int, func()) {
+func (h *eventHub) listen(code, viewerID string) (chan int, func()) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	stream := make(chan int, 1)
 	if h.rooms[code] == nil {
-		h.rooms[code] = make(map[chan int]struct{})
+		h.rooms[code] = make(map[chan int]string)
 	}
-	h.rooms[code][stream] = struct{}{}
+	h.rooms[code][stream] = viewerID
 	return stream, func() {
 		h.mu.Lock()
 		defer h.mu.Unlock()
 		delete(h.rooms[code], stream)
 		if len(h.rooms[code]) == 0 {
 			delete(h.rooms, code)
+			h.cancelLive(code)
 		}
 	}
 }
 
-func (h *eventHub) publish(code string, revision int) {
+func (h *eventHub) publish(code string, revision int, privatePlayer string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	for stream := range h.rooms[code] {
+	// Send controls and privacy changes immediately. A private notification
+	// cannot replace a pending signal owed to the whole room.
+	if signal := h.live[code]; privatePlayer == "" && signal != nil && revision >= signal.revision {
+		h.cancelLive(code)
+	}
+	h.send(code, revision, privatePlayer)
+}
+
+// One shared IP may host 50 devices. Coalesce only public map fixes, never
+// game actions. A non-sliding timer bounds the delay under continuous load.
+func (h *eventHub) publishLive(code string, revision int) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	n := len(h.rooms[code])
+	if n == 0 {
+		return
+	}
+	if pending := h.live[code]; pending != nil {
+		pending.revision = max(pending.revision, revision)
+		return
+	}
+	if n <= 5 {
+		h.send(code, revision, "")
+		return
+	}
+	delay := min(1800*time.Millisecond, time.Duration(n)*32*time.Millisecond)
+	signal := &liveSignal{revision: revision}
+	h.live[code] = signal
+	signal.timer = time.AfterFunc(delay, func() {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		if h.live[code] != signal {
+			return
+		}
+		delete(h.live, code)
+		select {
+		case <-h.done:
+		default:
+			h.send(code, signal.revision, "")
+		}
+	})
+}
+
+// Call with mu held.
+func (h *eventHub) cancelLive(code string) {
+	if signal := h.live[code]; signal != nil {
+		signal.timer.Stop()
+		delete(h.live, code)
+	}
+}
+
+func (h *eventHub) send(code string, revision int, privatePlayer string) {
+	for stream, viewer := range h.rooms[code] {
+		if privatePlayer != "" && viewer != gm && viewer != privatePlayer {
+			continue
+		}
 		// Pending signals are coalesced. Readers fetch the latest authoritative state.
 		latest := revision
 		select {
@@ -108,8 +170,13 @@ func (a *api) stream(w http.ResponseWriter, r *http.Request) {
 		respond(w, r, nil, failure(503, "stream_capacity", "实时连接已满，请稍后重试。"))
 		return
 	}
-	updates, unsubscribe := a.events.listen(code)
-	defer unsubscribe()
+	var updates <-chan int
+	var unsubscribe func()
+	defer func() {
+		if unsubscribe != nil {
+			unsubscribe()
+		}
+	}()
 	ctx := r.Context()
 	type connection struct {
 		revision int
@@ -123,6 +190,9 @@ func (a *api) stream(w http.ResponseWriter, r *http.Request) {
 		if !viewer.Active {
 			return nil, false, unauthorized()
 		}
+		// Attach after authorization while the room row is still locked. No event
+		// can slip between the initial snapshot revision and subscription.
+		updates, unsubscribe = a.events.listen(code, viewer.ID)
 		return connection{revision: g.Revision, id: viewer.ID}, false, nil
 	})
 	if err != nil {

@@ -30,11 +30,14 @@ func TestUpgradeRoomWorkflow(t *testing.T) {
 	publish, points := true, 8
 	action("/v2/tasks", testGM, taskConfig{ID: "t01", Tags: []string{"街区", "观察"}, Points: &points, DurationMinutes: 10, Published: &publish}, 200)
 	published := state(testGM).Tasks[0]
-	if !published.Published || published.EndsAt == nil || published.Points != 8 {
+	if !published.Published || published.EndsAt != nil || published.DurationMinutes != 10 || published.Points != 8 {
 		t.Fatalf("bad live task config: %+v", published)
 	}
 	action("/v2/tasks", testGM, taskConfig{ID: "t02", Title: "获得卡片", RewardCardID: rewardID, Published: &publish}, 200)
 	action("/control", testGM, controlInput{Action: "start"}, 200)
+	if opening := state(testGM); opening.Tasks[0].EndsAt == nil || !opening.Tasks[0].EndsAt.Equal(opening.Deadline.Add(-5*time.Minute)) {
+		t.Fatal("the opening task did not start with the game clock")
+	}
 	hunter, humans := f.team(code, one, two)
 	participant := humans[0]
 	action("/tasks/t01/claim", participant.Token, emptyInput{}, 200)

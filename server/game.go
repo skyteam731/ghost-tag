@@ -47,8 +47,9 @@ type task struct {
 }
 
 type taskView struct {
-	TeamOnce  bool `json:"teamOnce,omitempty"`
-	TeamTaken bool `json:"teamTaken,omitempty"`
+	ReleaseMinute int  `json:"releaseMinute,omitempty"`
+	TeamOnce      bool `json:"teamOnce,omitempty"`
+	TeamTaken     bool `json:"teamTaken,omitempty"`
 	task
 	Published     bool   `json:"published"`
 	Claimed       bool   `json:"claimed"`
@@ -110,6 +111,7 @@ type scores struct {
 
 // The compact aggregate is locked per room. Credentials and evidence are stored separately.
 type room struct {
+	Plan                   map[string]planEntry `json:",omitempty"`
 	SkipNext               map[string]time.Time
 	SkipWindow             map[string]bool
 	StayUntil              map[string]time.Time
@@ -119,6 +121,19 @@ type room struct {
 	Revision               int
 	Deadline               *time.Time
 	PausedFor              time.Duration
+	PausedAt               *time.Time           `json:",omitempty"`
+	ResumedAt              *time.Time           `json:",omitempty"`
+	ConsumedThrough        int                  `json:",omitempty"`
+	HistorySince           map[string]time.Time `json:",omitempty"`
+	LastPublicPoint        map[string]position  `json:",omitempty"`
+	LocationHistoryCount   int                  `json:",omitempty"`
+	HistoryExpiresAt       *time.Time           `json:",omitempty"`
+	pendingRounds          []locationHistoryRound
+	finishedAt             *time.Time
+	privateUpdate          string
+	liveUpdate             bool
+	SampleSince            map[string]time.Time `json:",omitempty"`
+	deleteHistory          bool
 	DurationMinutes        int
 	GhostCount             int
 	Players                []player
@@ -153,9 +168,21 @@ type room struct {
 }
 
 type snapshot struct {
+	PlanEvents             []planEvent          `json:"planEvents"`
+	PlanVersion            string               `json:"planVersion,omitempty"`
+	NextWave               *taskWave            `json:"nextWave,omitempty"`
+	SupportsTaskWaves      bool                 `json:"supportsTaskWaves"`
+	CanViewLive            bool                 `json:"canViewLive"`
+	HistoryConsent         bool                 `json:"historyConsent"`
+	LocationHistoryCount   int                  `json:"locationHistoryCount,omitempty"`
+	HistoryExpiresAt       *time.Time           `json:"historyExpiresAt,omitempty"`
 	SkipSharePending       bool                 `json:"skipSharePending,omitempty"`
 	SkipShareActive        bool                 `json:"skipShareActive,omitempty"`
 	StayUntil              *time.Time           `json:"stayUntil,omitempty"`
+	StayRemainingSeconds   int                  `json:"stayRemainingSeconds,omitempty"`
+	PausedAt               *time.Time           `json:"pausedAt,omitempty"`
+	CanEndAutomaticWindow  bool                 `json:"canEndAutomaticWindow"`
+	ManualCardReview       bool                 `json:"manualCardReview"`
 	RulesVersion           int                  `json:"rulesVersion"`
 	Code                   string               `json:"code"`
 	Name                   string               `json:"name"`
@@ -256,9 +283,11 @@ func (g *room) remaining(now time.Time) time.Duration {
 
 func (g *room) view(viewer player, now time.Time, catalog []task, evidence map[string]evidenceSummary) snapshot {
 	state := snapshot{
-		Code: g.Code, Name: g.Name, Status: g.Status, Revision: g.Revision, RulesVersion: 1,
-		ServerNow: now, Deadline: g.Deadline, RemainingSeconds: int((g.remaining(now) + time.Second - 1) / time.Second),
-		DurationMinutes: g.DurationMinutes, GhostCount: g.GhostCount, Viewer: viewer,
+		SupportsTaskWaves: true,
+		Code:              g.Code, Name: g.Name, Status: g.Status, Revision: g.Revision, RulesVersion: 1,
+		ServerNow: now, Deadline: g.Deadline, PausedAt: g.PausedAt, CanEndAutomaticWindow: true, ManualCardReview: true,
+		RemainingSeconds: int((g.remaining(now) + time.Second - 1) / time.Second),
+		DurationMinutes:  g.DurationMinutes, GhostCount: g.GhostCount, Viewer: viewer,
 		Players: g.Players, Announcements: slices.Clone(g.Announcements), Scores: g.tally(), Result: g.Result,
 		Tasks: []taskView{}, Submissions: []submissionView{}, Captures: []capture{},
 	}
@@ -271,10 +300,27 @@ func (g *room) view(viewer player, now time.Time, catalog []task, evidence map[s
 		}
 		state.ReadyPlayerIDs = &ids
 	}
-	g.cityNotices(&state, viewer, now)
+	g.projectPlan(&state, viewer, now)
+	g.cityNotices(&state, viewer, g.gameNow(now))
 	for index := range state.Announcements {
 		entry := &state.Announcements[index]
 		entry.PacketClaimed = g.PacketClaims[entry.ID][viewer.ID]
+	}
+	// Build only this viewer's occupancy index. Never cache a projection
+	// across viewers or expose the author of another person's submission.
+	submitted, teamSlots := map[string]bool{}, map[string]bool{}
+	for _, record := range g.Submissions {
+		if viewer.Role != gm && record.reservesTask() {
+			if record.PlayerID == viewer.ID {
+				submitted[record.TaskID] = true
+			} else if record.reservesTeamSlot(viewer) {
+				teamSlots[record.TaskID] = true
+			}
+		}
+		if record.Status != "draft" && (viewer.Role == gm || viewer.ID == record.PlayerID) {
+			proof := evidence[record.ID]
+			state.Submissions = append(state.Submissions, submissionView{submission: record, Answer: proof.Answer, HasPhoto: proof.HasPhoto})
+		}
 	}
 	addTask := func(card task) {
 		if viewer.Role == gm || g.Published[card.ID] {
@@ -283,8 +329,13 @@ func (g *room) view(viewer player, now time.Time, catalog []task, evidence map[s
 			if viewer.Role == gm {
 				hint = configuredHint
 			}
-			taken := g.teamTaken(viewer.ID, card.ID)
-			state.Tasks = append(state.Tasks, taskView{task: card, TeamOnce: g.teamOnce(card.ID), TeamTaken: taken, Published: g.Published[card.ID], Claimed: g.Claims[viewer.ID][card.ID],
+			once := g.teamOnce(card.ID)
+			taken := once && teamSlots[card.ID]
+			release := 0
+			if viewer.Role == gm {
+				release = g.taskMinute(card.ID)
+			}
+			state.Tasks = append(state.Tasks, taskView{task: card, ReleaseMinute: release, TeamOnce: once, TeamTaken: taken, Published: g.Published[card.ID], Claimed: g.Claims[viewer.ID][card.ID],
 				Eligible: !taken && !g.TaskBlocks[viewer.ID][card.ID], Expired: g.Expired[card.ID], HintAvailable: configuredHint != "", Hint: hint})
 		}
 	}
@@ -314,27 +365,43 @@ func (g *room) view(viewer player, now time.Time, catalog []task, evidence map[s
 	if g.Expanded {
 		state.RulesVersion = 2
 	}
-	for _, record := range g.Submissions {
-		if record.Status != "draft" && (viewer.Role == gm || viewer.ID == record.PlayerID) {
-			proof := evidence[record.ID]
-			state.Submissions = append(state.Submissions, submissionView{submission: record, Answer: proof.Answer, HasPhoto: proof.HasPhoto})
-		}
-	}
 	for _, record := range g.Captures {
 		if record.Status != "draft" && (viewer.Role == gm || viewer.ID == record.GhostID) {
 			state.Captures = append(state.Captures, record)
 		}
 	}
-	g.populateUpgrade(&state, viewer, now, evidence)
+	g.populateUpgrade(&state, viewer, now, evidence, submitted)
 	return state
 }
 
 func (g *room) advance(now time.Time) bool {
+	if g.HistoryExpiresAt != nil && !now.Before(*g.HistoryExpiresAt) {
+		g.deleteHistory = true
+		g.HistoryExpiresAt = nil
+		g.LocationHistoryCount = 0
+		return true
+	}
+	if g.Status == paused {
+		// Pre-0.2.10 saved rooms have no pause timestamp. Freeze from the
+		// first read, discard stale coordinates and never infer history consent.
+		if g.PausedAt != nil {
+			return false
+		}
+		g.PausedAt = &now
+		g.HistorySince, g.LastPublicPoint = nil, nil
+		g.LiveWindowSince, g.LiveParticipation, g.SkipWindow, g.Positions = nil, nil, nil, nil
+		g.LocationSharing.PublicActive = false
+		return true
+	}
 	if g.Status == active && !now.Before(*g.Deadline) {
+		g.finishedAt = g.Deadline
+		g.sealHistory(*g.Deadline)
 		g.stopClock()
 		return true
 	}
 	locationChanged := g.advanceLiveWindow(now)
+	released := g.releaseTasks(now)
+	planChanged := g.advancePlan(now)
 	for id, end := range g.StayUntil {
 		if !end.After(now) {
 			delete(g.StayUntil, id)
@@ -342,10 +409,11 @@ func (g *room) advance(now time.Time) bool {
 		}
 	}
 	positionsChanged := g.purgeExpiredPositions(now)
-	return g.advanceTasksAndZones(now) || locationChanged || positionsChanged
+	return g.advanceTasksAndZones(now) || released || planChanged || locationChanged || positionsChanged
 }
 
 func (g *room) stopClock() {
+	g.Plan = nil
 	g.closeTaskAndPurchaseReviews()
 	g.Deadline = nil
 	g.PausedFor = 0
@@ -403,24 +471,40 @@ func (g *room) control(action string, now time.Time) error {
 		}
 		g.Ready = nil
 		g.beginClock(now, time.Duration(g.DurationMinutes)*time.Minute)
+		for id, cfg := range g.TaskConfigs {
+			if g.Published[id] && !g.Expired[id] && cfg.DurationMinutes > 0 && cfg.EndsAt == nil {
+				g.startTaskTimer(id, now)
+			}
+		}
 	case "pause":
 		if g.Status != active {
 			return wrongPhase()
 		}
 		g.PausedFor = g.remaining(now)
-		g.ZoneSamples = nil
+		g.PausedAt = &now
+		g.finishLiveWindow(now)
+		g.Positions = nil
+		if g.LocationSharing.PublicationMode == "manual" {
+			g.LocationSharing.PublicActive = false
+		}
+		if g.LocationSharing.PublicationMode == "timetable" {
+			g.ConsumedThrough = int(g.elapsed(now) / time.Minute)
+		}
 		g.Deadline = nil
 		g.Status = paused
 	case "resume":
 		if g.Status != paused {
 			return wrongPhase()
 		}
+		g.resumeTimers(now)
+		g.ResumedAt = &now
 		g.beginClock(now, g.PausedFor)
 		g.PausedFor = 0
 	case "end":
 		if g.Status != active && g.Status != paused {
 			return wrongPhase()
 		}
+		g.sealHistory(now)
 		g.stopClock()
 	default:
 		return invalid("未知比赛操作。")
@@ -600,7 +684,7 @@ func (g *room) closeTaskAndPurchaseReviews() {
 		}
 	}
 	for id, record := range g.Reviews {
-		if (record.Kind == "task" || record.Kind == "purchase") && record.Status == pending {
+		if (record.Kind == "task" || record.Kind == "purchase" || record.Kind == "redeem") && record.Status == pending {
 			record.Status = closed
 			record.Note = "赛程结束，未完成审核。"
 			g.Reviews[id] = record
