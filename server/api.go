@@ -155,6 +155,9 @@ func readJSON[T any](w http.ResponseWriter, r *http.Request, secret []byte) (T, 
 	const commandLimit = 16 << 10
 	limit := int64(commandLimit)
 	switch any(value).(type) {
+	case createInput:
+		// Authenticated room creation can include a portable activity file.
+		limit += 1 << 20
 	case submitInput, reviewEdit, captureInput:
 		limit += int64(base64.StdEncoding.EncodedLen(maxPhoto))
 	}
@@ -251,7 +254,13 @@ func (a *api) createRoom(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	value, err := a.store.create(r.Context(), name, input.DurationMinutes, input.GhostCount, input.RulesVersion == 2, input.Preset, key)
+	g := newRoom("", name, input.DurationMinutes, input.GhostCount)
+	g.Expanded = input.RulesVersion == 2
+	if err := a.prepareOpening(g, input.Preset); err != nil {
+		respond(w, r, nil, err)
+		return
+	}
+	value, err := a.store.create(r.Context(), g, key)
 	respond(w, r, value, err)
 }
 
@@ -517,11 +526,14 @@ func cleanPhoto(input string) ([]byte, error) {
 }
 
 func (a *api) reviewSubmission(r *http.Request, _ pgx.Tx, g *room, _ player, now time.Time, input reviewInput) error {
+	return a.decideSubmission(g, now, r.PathValue("id"), input)
+}
+
+func (a *api) decideSubmission(g *room, now time.Time, id string, input reviewInput) error {
 	note, valid := bounded(input.Note, 0, 250)
 	if !valid {
 		return invalid("审核说明最多 250 字。")
 	}
-	id := r.PathValue("id")
 	if err := g.checkReviewRevision(id, input.ExpectedRevision); err != nil {
 		return err
 	}

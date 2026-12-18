@@ -176,6 +176,10 @@ final class GameSession: ObservableObject {
     @Published private(set) var syncState = "正在连接"
     @Published var errorMessage: String?
     @Published var feedback: String?
+    #if os(macOS)
+    @Published private(set) var pendingGMExit: String?
+    private var withdrawingGM = false
+    #endif
 
     private let defaults: UserDefaults
     private var credential: String?
@@ -219,6 +223,9 @@ final class GameSession: ObservableObject {
 
     func disconnect() {
         generation += 1
+        #if os(macOS)
+        pendingGMExit = nil
+        #endif
         socket?.cancel(with: .goingAway, reason: nil)
         socketLoop?.cancel()
         pollLoop?.cancel()
@@ -330,6 +337,41 @@ final class GameSession: ObservableObject {
             token = try await issueOwnerTicket(APIClient(host: host))
         }
         return token
+    }
+
+    private var gmExitKey: String? {
+        guard mode == .gm, let saved else { return nil }
+        return "gmLocationExit." + SHA256.hash(data: Data("\(saved.host)\n\(saved.code)".utf8)).description
+    }
+
+    func requestGMExit(window: String) {
+        guard let key = gmExitKey, room?.liveWindowId == window else { return }
+        defaults.set(window, forKey: key)
+        pendingGMExit = window
+    }
+
+    private func reconcileGMExit(_ current: RoomSnapshot) {
+        guard let key = gmExitKey, saved?.code == current.code, let window = defaults.string(forKey: key) else { return }
+        if current.status != .active || current.liveWindowId != window || current.liveLocationJoined != true {
+            defaults.removeObject(forKey: key)
+            pendingGMExit = nil
+        } else if pendingGMExit != window {
+            pendingGMExit = window
+        }
+    }
+
+    // Retrying a withdrawal must not block the GM's other controls or clear
+    // feedback about a review. No point or credential goes into this queue.
+    func retryGMExit() async {
+        guard !withdrawingGM, let window = pendingGMExit, room?.liveWindowId == window,
+              let saved, let credential, let client = try? APIClient(host: saved.host) else { return }
+        withdrawingGM = true
+        defer { withdrawingGM = false }
+        let request: [String: Any] = ["scope": "liveJoin", "windowId": window, "enabled": false]
+        let _: APIEnvelope? = try? await post(APIEnvelope.self, using: client,
+                                            path: "/rooms/\(saved.code)/v2/location/consent",
+                                            bearer: credential, body: request)
+        if pendingGMExit == window && !Task.isCancelled { await refresh(showError: false) }
     }
 
     func locationHistory() async throws -> LocationHistoryReply {
@@ -513,6 +555,9 @@ final class GameSession: ObservableObject {
         if !snapshot.status.acceptsDrafts, room?.status != snapshot.status { removeDrafts() }
         receivedAt = Date()
         room = snapshot
+        #if os(macOS)
+        reconcileGMExit(snapshot)
+        #endif
         syncState = socketReady ? "实时连接" : "自动同步"
     }
 
@@ -601,7 +646,7 @@ final class GameSession: ObservableObject {
     }
 
     private func post<T: Decodable & Sendable>(_ type: T.Type, using client: APIClient, path: String, bearer: String?, body: [String: Any]) async throws -> T {
-        let encoded = try JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])
+        let encoded = try JSONSerialization.data(withJSONObject: body, options: [.sortedKeys, .withoutEscapingSlashes])
         var fingerprint = SHA256()
         fingerprint.update(data: Data("\(client.origin.absoluteString)\n\(path)\n\(bearer ?? "")\n".utf8))
         fingerprint.update(data: encoded)

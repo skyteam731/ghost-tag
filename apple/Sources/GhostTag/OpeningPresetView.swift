@@ -10,13 +10,17 @@ struct OpeningPresetView: View {
     @State private var importing = false
     @State private var editTasks = false
     @State private var message: String?
+    @State private var preview: ActivityPreview?
+    @State private var scheduleChange: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Menu("组局预设", systemImage: "square.stack.3d.up") {
                     ForEach(OpeningPreset.builtIns, id: \.name) { kit in
-                        Button("\(kit.name) · \(kit.durationMinutes) 分钟 · \(kit.taskIds.count) 张") { apply(kit) }
+                        Button("\(kit.name) · \(kit.durationMinutes) 分钟 · \(kit.taskIds.count) 张开场") {
+                            preview = .init(kit: kit, purpose: .apply)
+                        }
                     }
                     Divider()
                     Button("自选开场任务…") {
@@ -27,7 +31,7 @@ struct OpeningPresetView: View {
                 Button("导入预设…", systemImage: "square.and.arrow.down") { importing = true }
                 Spacer()
                 if preset != nil {
-                    Button("移除预设") { preset = nil; message = nil }
+                    Button("移除预设") { preset = nil; message = nil; scheduleChange = nil }
                 } else if let link = URL(string: "https://insetext.com/ghost/#preset") {
                     Link("去网页选题", destination: link)
                 }
@@ -38,7 +42,7 @@ struct OpeningPresetView: View {
             if let kit = preset {
                 Picker("位置共享", selection: Binding(
                     get: { preset?.locationMode ?? kit.locationMode },
-                    set: { preset?.locationMode = $0 }
+                    set: { changeSharing($0, schedule: kit.scheduleMinutes ?? []) }
                 )) {
                     ForEach(OpeningPreset.LocationMode.allCases, id: \.self) { mode in
                         Text(mode.title).tag(mode)
@@ -47,8 +51,11 @@ struct OpeningPresetView: View {
                 if kit.locationMode == .timetable {
                     GMLocationSchedule(minutes: Binding(
                         get: { preset?.scheduleMinutes ?? [] },
-                        set: { preset?.scheduleMinutes = $0 }
+                        set: { changeSharing(.timetable, schedule: $0) }
                     ), duration: minutes)
+                }
+                if let scheduleChange {
+                    Label(scheduleChange, systemImage: "calendar.badge.exclamationmark").foregroundStyle(.secondary)
                 }
                 if kit.locationMode != .off {
                     GMLocationRules(audience: Binding(
@@ -63,29 +70,46 @@ struct OpeningPresetView: View {
                     Button("开场任务 · \(kit.taskIds.count) 张", systemImage: "checklist") { editTasks = true }
                     Spacer()
                     Button("另存为预设…") {
-                        var snapshot = kit
-                        snapshot.name = name
-                        snapshot.durationMinutes = minutes
-                        snapshot.ghostCount = ghosts
-                        do { try savePreset(snapshot); message = nil }
+                        let snapshot = kit.updating(name: name, minutes: minutes, ghosts: ghosts)
+                        do { preview = .init(kit: try snapshot.validated(), purpose: .save); message = nil }
                         catch { message = error.localizedDescription }
                     }
                 }
                 if !kit.taskIds.isEmpty {
-                    Text(kit.taskIds.map { id in OpeningPreset.catalog.first { $0.id == id }?.title ?? id }
+                    let entries = kit.entries
+                    Text(kit.taskIds.map { id in entries.first { $0.id == id }?.title ?? id }
                         .joined(separator: " · ")).lineLimit(2).font(.callout).foregroundStyle(.secondary)
                 }
-                Text("时刻表、观看规则和按轮回看需要新版服务端。").font(.caption).foregroundStyle(.secondary)
+                if kit.version == 2 {
+                    Text("\(kit.timeline.count) 个计划事件 · \(kit.releaseMinutes.count) 张定时任务 · \(kit.cards?.count ?? 0) 张卡片")
+                        .font(.callout).foregroundStyle(.secondary)
+                }
+                if !kit.hasValidSchedule(for: minutes) {
+                    Label("计划时刻须早于比赛结束，请调整时长或共享时刻。", systemImage: "exclamationmark.triangle")
+                        .foregroundStyle(.orange)
+                }
             }
             if let message { Text(message).foregroundStyle(.red).font(.callout) }
         }
         .fileImporter(isPresented: $importing, allowedContentTypes: [.json]) { selection in
-            do { apply(try OpeningPreset.read(from: selection.get())) }
-            catch { message = error.localizedDescription }
+            if case let .success(url) = selection {
+                do { preview = .init(kit: try OpeningPreset.read(from: url), purpose: .apply) }
+                catch { message = error.localizedDescription }
+            }
         }
         .sheet(isPresented: $editTasks) {
-            OpeningTaskSelection(selected: preset?.taskIds ?? []) { preset?.taskIds = $0 }
+            if let kit = preset {
+                OpeningTaskSelection(selected: kit.taskIds, kit: kit) { preset?.taskIds = $0 }
+            }
         }
+        .sheet(item: $preview) { ActivityPreviewSheet(preview: $0, apply: apply) }
+    }
+
+    private func changeSharing(_ mode: OpeningPreset.LocationMode, schedule: [Int]) {
+        let count = preset?.events?.count ?? 0
+        preset?.changeSharing(mode, schedule: schedule)
+        let removed = count - (preset?.events?.count ?? 0)
+        scheduleChange = removed > 0 ? "已同步移除 \(removed) 条不再排期的共享预告。原文件未改变。" : nil
     }
 
     private func startPreset() {
@@ -103,6 +127,7 @@ struct OpeningPresetView: View {
             minutes = kit.durationMinutes
             ghosts = kit.ghostCount
             message = nil
+            scheduleChange = nil
         } catch { message = error.localizedDescription }
     }
 }
@@ -110,12 +135,13 @@ struct OpeningPresetView: View {
 private struct OpeningTaskSelection: View {
     @Environment(\.dismiss) private var dismiss
     @State var selected: [String]
+    let kit: OpeningPreset
     var apply: ([String]) -> Void
     @State private var search = ""
     @State private var onlySelected = false
 
     private var entries: [OpeningPreset.Entry] {
-        OpeningPreset.catalog.filter { task in
+        kit.entries.filter { task in
             (!onlySelected || selected.contains(task.id)) && (search.trimmed.isEmpty ||
              [task.id, task.title, task.category].contains { $0.localizedStandardContains(search.trimmed) })
         }
@@ -128,6 +154,7 @@ private struct OpeningTaskSelection: View {
                 TextField("搜索名称、类别或编号", text: $search).textFieldStyle(.roundedBorder)
                 Toggle("只看已选", isOn: $onlySelected)
             }
+            let releases = kit.releaseMinutes
             List(entries) { entry in
                 Toggle(isOn: Binding(
                     get: { selected.contains(entry.id) },
@@ -140,10 +167,14 @@ private struct OpeningTaskSelection: View {
                         Text(entry.title)
                         Spacer()
                         Text(entry.category).foregroundStyle(.secondary)
-                        Text("\(entry.points) 分").monospacedDigit()
+                        if let minute = releases[entry.id] { Text("第 \(minute) 分钟放题") }
+                        else if let reward = kit.tasks?.first(where: { $0.ref == entry.id })?.rewardRef,
+                                let card = kit.cards?.first(where: { $0.ref == reward }) { Text(card.title) }
+                        else { Text("\(entry.points) 分").monospacedDigit() }
                     }
                 }
                 .toggleStyle(.checkbox)
+                .disabled(releases[entry.id] != nil)
                 .padding(.vertical, 3)
             }
             HStack {
@@ -157,40 +188,28 @@ private struct OpeningTaskSelection: View {
 }
 
 @MainActor
-private func savePreset(_ preset: OpeningPreset) throws {
+func savePreset(_ preset: OpeningPreset) throws -> Bool {
     let bytes = try preset.encoded()
     let panel = NSSavePanel()
     panel.allowedContentTypes = [.json]
     panel.nameFieldStringValue = "GhostTag-" + preset.name.replacingOccurrences(of: "/", with: "-") + ".json"
-    guard panel.runModal() == .OK, let url = panel.url else { return }
+    guard panel.runModal() == .OK, let url = panel.url else { return false }
     try bytes.write(to: url, options: .atomic)
+    return true
 }
 
 struct ExportOpeningPreset: View {
     let room: RoomSnapshot
     @State private var message: String?
+    @State private var preview: ActivityPreview?
 
     var body: some View {
         Button("导出组局预设…", systemImage: "square.and.arrow.up") {
-            let sharing = room.locationSharing
-            let automatic = sharing?.enabled == true && sharing?.publicationMode == "automatic" &&
-                sharing?.startsAt == nil && sharing?.participantIds == nil
-            // A timed or restricted audience must not become all players in the next game.
-            let timetable = sharing?.enabled == true && sharing?.publicationMode == "timetable" && sharing?.participantIds == nil
-            let mode: OpeningPreset.LocationMode = if sharing?.sharingDisabled == true { .off }
-                else if timetable { .timetable }
-                else if automatic { .automatic }
-                else { .manual }
-            let allowed = Set(OpeningPreset.catalog.map(\.id))
-            let ids = room.tasks.filter { $0.published && $0.expired != true && allowed.contains($0.id) }.map(\.id)
-            let template = OpeningPreset(version: 1, name: room.name, durationMinutes: room.durationMinutes,
-                                         ghostCount: room.ghostCount, locationMode: mode, taskIds: ids,
-                                         scheduleMinutes: timetable ? sharing?.scheduleMinutes : nil,
-                                         audienceRule: sharing?.audienceRule, retainLastPoint: sharing?.retainLastPoint)
-            do { try savePreset(template) }
+            do { preview = try ActivityPreview.export(room) }
             catch { message = error.localizedDescription }
         }
-        .help("保存赛制、共享规则和内置任务编号，不含位置和名单。限时、分轮或指定名单的共享改为手动发起。")
+        .help("先预览任务、卡片和比赛计划。名单、坐标和私密备注不随预设导出。")
+        .sheet(item: $preview) { ActivityPreviewSheet(preview: $0) }
         .alert("预设未保存", isPresented: Binding(get: { message != nil }, set: { if !$0 { message = nil } })) {
             Button("关闭") {}
         } message: { Text(message ?? "") }

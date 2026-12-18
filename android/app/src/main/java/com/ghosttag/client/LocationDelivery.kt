@@ -33,7 +33,7 @@ internal data class LocationDelivery(
     val pendingStop: Set<String> = emptySet(),
     val stopping: Boolean = false,
     val ownPublicPosition: Position? = null,
-    val acceptedWindowExits: Set<String> = emptySet()
+    val acceptedStops: Set<String> = emptySet()
 ) {
     val sharingStopPending: Boolean get() = pendingStop.any { it != LocationSharingService.PENALTY && !it.isWindowExit() }
     val retryableStopPending: Boolean get() = pendingStop.any { it != windowExitScope(null) }
@@ -89,7 +89,7 @@ internal object LocationReports {
 
     suspend fun sendStops(context: Context, session: Session, api: RoomApi, tryLegacyExit: Boolean = false): Boolean {
         val current = forSession(context, session)
-        val scopes = current.pendingStop.filter { it !in current.acceptedWindowExits && (tryLegacyExit || it != windowExitScope(null)) }
+        val scopes = current.pendingStop.filter { it !in current.acceptedStops && (tryLegacyExit || it != windowExitScope(null)) }
         if (current.stopping || scopes.isEmpty()) return false
         updates.value = current.copy(stopping = true)
         val prefs = preferences(context)
@@ -121,9 +121,9 @@ internal object LocationReports {
                     delivered = true
                     val latest = updates.value
                     if (latest.playerId != session.playerId || scope !in latest.pendingStop) return@withLock
-                    // Keep public uploads blocked until a fresh snapshot confirms the exit.
-                    if (scope.isWindowExit()) {
-                        updates.value = latest.copy(acceptedWindowExits = latest.acceptedWindowExits + scope)
+                    // An HTTP acknowledgement can arrive before the room refresh.
+                    if (scope.isWindowExit() || scope == LiveLocationConsent.STOP.wireValue) {
+                        updates.value = latest.copy(acceptedStops = latest.acceptedStops + scope)
                         return@withLock
                     }
                     val remaining = latest.pendingStop - scope
@@ -137,12 +137,18 @@ internal object LocationReports {
         return delivered
     }
 
-    fun reconcileWindowExits(context: Context, session: Session, room: Room) {
+    fun reconcileStops(context: Context, session: Session, room: Room) {
         val current = forSession(context, session)
         val activeScope = windowExitScope(room.liveWindowId).takeIf { room.locationSharing.publicActive }
         val expired = current.pendingStop.filter { scope ->
-            scope.isWindowExit() && (scope != activeScope ||
-                (!room.liveLocationJoined && (room.liveLocationEligible || scope in current.acceptedWindowExits)))
+            when {
+                scope.isWindowExit() -> scope != activeScope ||
+                    (!room.liveLocationJoined && (room.liveLocationEligible || scope in current.acceptedStops))
+                scope == LiveLocationConsent.STOP.wireValue -> scope in current.acceptedStops && !room.liveAutoConsent &&
+                    !room.liveLocationJoined && !room.locationConsent && !room.publicLocationConsent &&
+                    room.positions.none { it.playerId == session.playerId }
+                else -> false
+            }
         }.toSet()
         discardStops(context, session, expired)
     }
@@ -154,7 +160,7 @@ internal object LocationReports {
         val key = secureHash(session.playerId)
         val remaining = current.pendingStop - removed
         preferences(context).edit().putStringSet("$key.pending", remaining).clearStopKeys(key, removed).apply()
-        updates.value = current.copy(pendingStop = remaining, acceptedWindowExits = current.acceptedWindowExits - removed)
+        updates.value = current.copy(pendingStop = remaining, acceptedStops = current.acceptedStops - removed)
     }
 
     fun clearPublicPosition(session: Session) {
@@ -176,7 +182,7 @@ internal object LocationReports {
         val key = secureHash(session.playerId)
         preferences(context).edit().remove("$key.pending").clearStopKeys(key, status.pendingStop).apply()
         updates.value = status.copy(pendingStop = emptySet(), stopping = false, ownPublicPosition = null, issue = null,
-            acceptedWindowExits = emptySet())
+            acceptedStops = emptySet())
     }
 
     private fun forSession(context: Context, session: Session): LocationDelivery {

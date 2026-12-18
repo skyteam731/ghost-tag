@@ -666,7 +666,7 @@ internal class PlayerModel(application: Application) : AndroidViewModel(applicat
             return
         }
         val mode = LocationSharingService.LIVE_REPORTING
-        if (historyOnly && (!room.liveLocationJoined || !room.locationSharing.retainLastPoint || expectedWindowId == null)) {
+        if (historyOnly && (historyConsent == null || !room.liveLocationJoined || !room.locationSharing.retainLastPoint || expectedWindowId == null)) {
             showError("当前轮次已变化，请重新确认回看授权。")
             return
         }
@@ -676,10 +676,11 @@ internal class PlayerModel(application: Application) : AndroidViewModel(applicat
                 LocationSharingService.stopMode(application, mode)
                 withTimeoutOrNull(1_000L) { LocationSharingService.modes.first { mode !in it } }
             }
-            val body = JSONObject().put("enabled", enabled).put("scope", consent.wireValue)
+            val body = if (historyOnly) JSONObject().put("enabled", historyConsent).put("scope", "liveHistory")
+                else JSONObject().put("enabled", enabled).put("scope", consent.wireValue)
             if (windowChoice && expectedWindowId != null) {
                 body.put("windowId", expectedWindowId)
-                if (room.locationSharing.retainLastPoint && historyConsent != null) body.put("historyConsent", historyConsent)
+                if (!historyOnly && room.locationSharing.retainLastPoint && historyConsent != null) body.put("historyConsent", historyConsent)
             }
             LocationReports.consentLock.withLock {
                 if (LocationReports.state.value.sharingStopPending) return@action
@@ -847,7 +848,7 @@ internal class PlayerModel(application: Application) : AndroidViewModel(applicat
             drafts.clear(session)
             LocationReports.roomEnded(app, session)
         }
-        LocationReports.reconcileWindowExits(app, session, room)
+        LocationReports.reconcileStops(app, session, room)
         if (room.liveReportMode() != LiveReportMode.PUBLIC || current.room?.liveWindowId != room.liveWindowId) {
             LocationReports.clearPublicPosition(session)
         }

@@ -374,7 +374,7 @@ func setLocationConsent(_ *http.Request, _ pgx.Tx, g *room, viewer player, now t
 		return failure(409, "location_disabled", "主持人已关闭本局位置共享。")
 	}
 	switch in.Scope {
-	case "liveAuto", "liveJoin", "liveStop":
+	case "liveAuto", "liveJoin", "liveStop", "liveHistory":
 		return g.setLiveConsent(viewer, now, in)
 	}
 	if viewer.Role == gm {
@@ -789,6 +789,12 @@ func (g *room) beginSamplePeriod(id string, now time.Time) {
 func (g *room) setLiveConsent(viewer player, now time.Time, in locationConsent) error {
 	id := viewer.ID
 	switch in.Scope {
+	case "liveHistory":
+		// Changing retention is never permission to join or rejoin a round.
+		if in.WindowID == "" || in.WindowID != g.windowID() || !g.liveJoined(id, now) {
+			return failure(409, "window_changed", "你已退出或本轮已结束，不能更改回看授权。")
+		}
+		return g.setHistoryConsent(viewer, now, in.WindowID, in.Enabled)
 	case "liveAuto":
 		if viewer.Role == gm {
 			return failure(403, "forbidden", "主持人可手动加入实时共享。")
@@ -833,18 +839,12 @@ func (g *room) setLiveConsent(viewer player, now time.Time, in locationConsent) 
 			return failure(403, "location_not_selected", "主持人没有将你加入本次共享名单。")
 		}
 		if in.Enabled && in.HistoryConsent != nil {
-			if *in.HistoryConsent {
-				if in.WindowID == "" || !g.LocationSharing.keepHistory() || viewer.Role == gm {
-					return invalid("请在允许回看的当前轮次单独选择授权。")
-				}
-				if g.HistorySince == nil {
-					g.HistorySince = make(map[string]time.Time)
-				}
-				if g.HistorySince[id].IsZero() {
-					g.HistorySince[id] = now
-				}
-			} else {
-				g.forgetCurrentPoint(id)
+			if err := g.setHistoryConsent(viewer, now, in.WindowID, *in.HistoryConsent); err != nil {
+				return err
+			}
+			// Earlier clients reuse liveJoin for a history-only change.
+			if g.liveJoined(id, now) {
+				return nil
 			}
 		}
 		if in.Enabled && !g.liveJoined(id, now) {
@@ -868,6 +868,23 @@ func (g *room) setLiveConsent(viewer player, now time.Time, in locationConsent) 
 	}
 	g.forgetCurrentPoint(id)
 	delete(g.Positions, id)
+	return nil
+}
+
+func (g *room) setHistoryConsent(viewer player, now time.Time, window string, enabled bool) error {
+	if !enabled {
+		g.forgetCurrentPoint(viewer.ID)
+		return nil
+	}
+	if window == "" || !g.LocationSharing.keepHistory() || viewer.Role == gm {
+		return invalid("请在允许回看的当前轮次单独选择授权。")
+	}
+	if g.HistorySince == nil {
+		g.HistorySince = make(map[string]time.Time)
+	}
+	if g.HistorySince[viewer.ID].IsZero() {
+		g.HistorySince[viewer.ID] = now
+	}
 	return nil
 }
 

@@ -99,8 +99,11 @@ class LiveMapNavigationTest {
                             requests.add(JSONObject(request))
                             JSONObject().put("ok", true)
                         }
-                        else -> liveFixtureJson().put("liveLocationJoined", requests.lastOrNull()?.optBoolean("enabled") == true)
-                            .put("historyConsent", requests.lastOrNull()?.optBoolean("historyConsent") == true)
+                        else -> liveFixtureJson().put("liveLocationJoined",
+                            requests.lastOrNull { r -> r.optString("scope") == "liveJoin" }?.optBoolean("enabled") == true)
+                            .put("historyConsent", requests.lastOrNull()?.let { r ->
+                                if (r.optString("scope") == "liveHistory") r.getBoolean("enabled") else r.optBoolean("historyConsent")
+                            } == true)
                             .put("revision", 12 + requests.size)
                     }.toString().encodeToByteArray()
                     it.getOutputStream().apply {
@@ -142,8 +145,10 @@ class LiveMapNavigationTest {
             compose.onNodeWithContentDescription("返回").performClick()
             compose.onNodeWithText("撤回回看授权").performScrollTo().performClick()
             compose.waitUntil(5_000) { compose.waitForIdle(); model.state.value.room?.historyConsent == false }
-            assertTrue(requests.last().getBoolean("enabled"))
-            assertFalse(requests.last().getBoolean("historyConsent"))
+            assertEquals("liveHistory", requests.last().getString("scope"))
+            assertEquals("first", requests.last().getString("windowId"))
+            assertFalse(requests.last().getBoolean("enabled"))
+            assertFalse(requests.last().has("historyConsent"))
             assertTrue(model.state.value.room?.liveLocationJoined == true)
         } finally {
             compose.runOnIdle { model.setForeground(false) }

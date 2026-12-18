@@ -143,6 +143,7 @@ struct RoomSnapshot: Decodable {
     let manualCardReview: Bool?
     let canEndAutomaticWindow: Bool?
     let supportsTaskWaves: Bool?
+    let supportsReviewBatch: Bool?
     let locationSharing: LocationSettings?
     let publicLocationConsent: Bool?
     let liveWindowId: String?

@@ -443,7 +443,7 @@ internal fun LocationTab(
         } else if (sharing.liveTracking) {
             item {
                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    LiveLocationControls(room, elapsedSinceSnapshot, reporting, canChangeSharing, synced, windowExitPending,
+                    LiveLocationControls(room, elapsedSinceSnapshot, reporting, canChangeSharing, synced, windowExitPending, delivery.sharingStopPending,
                         { liveConfirmation = it }, { model.setLiveLocationConsent(it, false, room.liveWindowId) },
                         { request(LocationPermissionAction.LIVE_RESUME) }, onMap,
                         { model.setLiveLocationConsent(LiveLocationConsent.JOIN, true, room.liveWindowId, it, historyOnly = true) })

@@ -1,8 +1,8 @@
 # 鬼抓人
 
-**[下载 0.3.0](https://github.com/skyteam731/ghost-tag/releases/tag/v0.3.0)** · [比赛计划与玩家预告](docs/RELEASE-0.3.0.md) · [共享、回看和赛报](docs/native-location.md) · [接口](docs/openapi.yaml)
+**[下载 0.3.1](https://github.com/skyteam731/ghost-tag/releases/tag/v0.3.1)** · [活动预设与批量审核](docs/RELEASE-0.3.1.md) · [共享、回看和赛报](docs/native-location.md) · [接口](docs/openapi.yaml)
 
-0.3.0 的 Mac 主持台可以按比赛用时编排任务、位置共享和定时提醒。赛前先排时间，开赛后仍能修改未来事件。手机赛况页显示下一组安排和倒计时，点开可看完整计划及主持人公开的题面。
+0.3.1 支持跨局复用任务、卡片与比赛计划，新增「街区接力」预设和最多 50 条任务的批量审核。Mac 主持台可以按比赛用时编排任务、位置共享和定时提醒。赛前先排时间，开赛后仍能修改未来事件。手机赛况页显示下一组安排和倒计时，点开可看完整计划及主持人公开的题面。
 
 一款供私人活动使用的城市任务赛。主持人在 Mac 建房，玩家用 iPhone 或 Android 加入。两队开赛后可以领卡、提交凭证、购买卡片并接收主持人公告。鬼队提交抓捕报告，由主持人核查。一条报告确认即判鬼队获胜。整局截止后先处理已有抓捕报告，其余情况按阵营总分结算，同分判平。
 
@@ -71,17 +71,17 @@ docker compose exec -T db pg_dump -U ghosttag ghosttag > ghosttag-$(date +%F).sq
 
 请将数据库备份保存到服务器以外的安全位置并定期做恢复演练。普通重启、更新使用 `docker compose down` 或 `docker compose up`；**不要随意运行 `docker compose down -v`**，它会删除数据库和 Caddy 的持久卷。
 
-项目提供的 `GhostTag-Linux-0.3.0.tar.gz` 和 `apply-host-upgrade.sh` 是既有 systemd/Nginx 安装的专用升级包，并非通用新装脚本。新服务器优先使用上面的 Compose 部署方式。超过 200 MiB 的公告附件还要确认 CDN、云防火墙或额外反向代理没有更低的请求体限制；应用单文件上限为 256 MiB。
+项目提供的 `GhostTag-Linux-0.3.1.tar.gz` 和 `apply-host-upgrade.sh` 是既有 systemd/Nginx 安装的专用升级包，并非通用新装脚本。新服务器优先使用上面的 Compose 部署方式。超过 200 MiB 的公告附件还要确认 CDN、云防火墙或额外反向代理没有更低的请求体限制；应用单文件上限为 256 MiB。
 
 ## 客户端安装与使用
 
-请将服务端、主持台和玩家端一起升级到 [0.3.0](https://github.com/skyteam731/ghost-tag/releases/tag/v0.3.0)。旧玩家端仍能收到发布后的任务，但无法提前查看计划。
+请将服务端、主持台和玩家端一起升级到 [0.3.1](https://github.com/skyteam731/ghost-tag/releases/tag/v0.3.1)。旧玩家端仍能收到发布后的任务，但无法提前查看计划。
 
 | 平台 | 当前附件 | 安装与启动 |
 | --- | --- | --- |
-| macOS 主持端 | `GhostTagGM-0.3.0-universal.zip` | 解压并打开 `GhostTagGM.app`。若系统拦截未公证测试包，在 Finder 中按住 Control 点击应用并选择“打开”。 |
-| Android 玩家端 | `GhostTag-Android-0.3.0.apk` | 下载 APK 后按 Android 提示允许本次安装来源，完成安装并打开。它以项目测试证书签名，用于测试分发。 |
-| iPhone 玩家端 | `GhostTagPlayer-0.3.0-iOS-Simulator.zip`，限模拟器 | 用 Xcode 16 或更新版本打开 `apple/iOS/GhostTagPlayer.xcodeproj`，选择 `GhostTagPlayer` scheme、设置自己的 Apple Developer 签名团队后构建到设备。 |
+| macOS 主持端 | `GhostTagGM-0.3.1-universal.zip` | 解压并打开 `GhostTagGM.app`。若系统拦截未公证测试包，在 Finder 中按住 Control 点击应用并选择“打开”。 |
+| Android 玩家端 | `GhostTag-Android-0.3.1.apk` | 下载 APK 后按 Android 提示允许本次安装来源，完成安装并打开。它以项目测试证书签名，用于测试分发。 |
+| iPhone 玩家端 | `GhostTagPlayer-0.3.1-iOS-Simulator.zip`，限模拟器 | 用 Xcode 16 或更新版本打开 `apple/iOS/GhostTagPlayer.xcodeproj`，选择 `GhostTagPlayer` scheme、设置自己的 Apple Developer 签名团队后构建到设备。 |
 
 主持人开房时输入 HTTPS 服务器地址和部署时配置的 `GM_SECRET`，创建房间，设置时长与鬼的数量。把六位邀请码和 HTTPS 地址提供给玩家。主持端可发布任务和公告、审核任务/抓捕/卡片申请、管理玩家、位置共享并控制比赛。主持密钥不要交给玩家。
 
@@ -120,7 +120,7 @@ Apple 客户端使用 Apple 地图；Android 底图使用 OpenStreetMap 在线�
 
 ## 下载构建
 
-0.3.0 测试包附带 `SHA256SUMS`。在解压前进入下载目录，运行 `shasum -a 256 -c SHA256SUMS` 可以核对整套文件。Android 安装包以项目测试证书签名，仅供本项目测试分发。
+0.3.1 测试包附带 `SHA256SUMS`。在解压前进入下载目录，运行 `shasum -a 256 -c SHA256SUMS` 可以核对整套文件。Android 安装包以项目测试证书签名，仅供本项目测试分发。
 
 ## V2 规则与接口
 

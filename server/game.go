@@ -168,6 +168,7 @@ type room struct {
 }
 
 type snapshot struct {
+	SupportsReviewBatch    bool                 `json:"supportsReviewBatch,omitempty"`
 	PlanEvents             []planEvent          `json:"planEvents"`
 	PlanVersion            string               `json:"planVersion,omitempty"`
 	NextWave               *taskWave            `json:"nextWave,omitempty"`
@@ -283,8 +284,9 @@ func (g *room) remaining(now time.Time) time.Duration {
 
 func (g *room) view(viewer player, now time.Time, catalog []task, evidence map[string]evidenceSummary) snapshot {
 	state := snapshot{
-		SupportsTaskWaves: true,
-		Code:              g.Code, Name: g.Name, Status: g.Status, Revision: g.Revision, RulesVersion: 1,
+		SupportsReviewBatch: viewer.Role == gm,
+		SupportsTaskWaves:   true,
+		Code:                g.Code, Name: g.Name, Status: g.Status, Revision: g.Revision, RulesVersion: 1,
 		ServerNow: now, Deadline: g.Deadline, PausedAt: g.PausedAt, CanEndAutomaticWindow: true, ManualCardReview: true,
 		RemainingSeconds: int((g.remaining(now) + time.Second - 1) / time.Second),
 		DurationMinutes:  g.DurationMinutes, GhostCount: g.GhostCount, Viewer: viewer,

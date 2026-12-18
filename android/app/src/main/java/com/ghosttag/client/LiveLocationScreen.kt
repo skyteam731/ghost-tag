@@ -93,12 +93,12 @@ private fun ScheduleMinutes(minutes: List<Int>) {
 @Composable
 internal fun LiveLocationControls(
     room: Room, elapsed: Long, reporting: Boolean, canChange: Boolean, online: Boolean,
-    windowExitPending: Boolean, onEnable: (LiveLocationConsent) -> Unit, onDisable: (LiveLocationConsent) -> Unit,
+    windowExitPending: Boolean, stopPending: Boolean, onEnable: (LiveLocationConsent) -> Unit, onDisable: (LiveLocationConsent) -> Unit,
     onResume: () -> Unit, onMap: (LiveMapRoute) -> Unit, onHistory: (Boolean) -> Unit
 ) {
     val sharing = room.locationSharing
     val open = room.liveRoundOpen(room.serverNow.plusMillis(elapsed))
-    val mode = room.liveReportMode(windowExitPending)
+    val mode = room.liveReportMode(windowExitPending).takeUnless { stopPending }
     val joined = open && mode == LiveReportMode.PUBLIC
     GameCard {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
@@ -122,6 +122,7 @@ internal fun LiveLocationControls(
         }
         if (room.skipSharePending) Text("下一轮入选时免共享。")
         Text(when {
+            stopPending -> "本机已停止发送，等待服务器确认撤回。"
             room.phase == Phase.WAITING -> "比赛开始前，本机不会定位或发送位置。"
             windowExitPending && room.liveWindowId != null -> "本机已停止公开上报，联网后会撤回本轮共享。"
             windowExitPending -> "本机已停止公开上报，旧版房间无法在断线后确认退出。"
@@ -142,7 +143,7 @@ internal fun LiveLocationControls(
         if (open && joined) {
             PrimaryAction("进入实时地图", { onMap(LiveMapRoute.JOINED) }, Modifier.fillMaxWidth())
             SecondaryAction("退出本轮共享", { onDisable(LiveLocationConsent.JOIN) }, Modifier.fillMaxWidth())
-        } else if (open) {
+        } else if (open && !stopPending) {
             if (room.liveLocationEligible && !room.skipShareActive && (!windowExitPending || room.liveWindowId == null)) {
                 PrimaryAction("加入位置共享", { onEnable(LiveLocationConsent.JOIN) }, Modifier.fillMaxWidth(),
                     enabled = canChange && online)
@@ -171,7 +172,7 @@ internal fun LiveLocationControls(
             }
         }
     }
-    if (room.canAuthorizeLiveAuto()) GameCard {
+    if (room.canAuthorizeLiveAuto() && !stopPending) GameCard {
         Text("自动定位", style = MaterialTheme.typography.titleMedium)
         Text(if (room.liveAutoConsent) "已开启。符合条件时自动加入，退出本轮会保留此设置。"
             else "开启后自动加入符合条件的轮次，其他比赛时间仅向主持人上报。",

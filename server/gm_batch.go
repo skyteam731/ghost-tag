@@ -67,3 +67,55 @@ func validBatchIDs(ids []string, maximum int) bool {
 	}
 	return true
 }
+
+type batchReviewItem struct {
+	ID               string `json:"id"`
+	ExpectedRevision *int   `json:"expectedRevision"`
+}
+
+type batchReviewInput struct {
+	Decision            string            `json:"decision"`
+	Note                string            `json:"note,omitempty"`
+	ExpectedPlanVersion string            `json:"expectedPlanVersion"`
+	Items               []batchReviewItem `json:"items"`
+}
+
+// Check the whole selection under the same room lock. Captures, purchases,
+// redemptions and score reversals always require a separate decision.
+func (a *api) reviewTaskBatch(_ *http.Request, _ pgx.Tx, g *room, _ player, now time.Time, in batchReviewInput) error {
+	if g.Status != active && g.Status != paused {
+		return wrongPhase()
+	}
+	if len(in.Items) < 1 || len(in.Items) > 50 || (in.Decision != "approve" && in.Decision != "reject") {
+		return invalid("请选择 1 至 50 条任务申请，再选择通过或驳回。")
+	}
+	if in.ExpectedPlanVersion == "" {
+		return invalid("请核对本批任务的奖励设置。")
+	}
+	if in.ExpectedPlanVersion != g.planVersion() {
+		return failure(409, "plan_changed", "任务、计划或赛况已变。本批未处理，请核对奖励后重选。")
+	}
+	pendingTasks := make(map[string]bool)
+	for _, record := range g.Submissions {
+		if record.Status == pending {
+			pendingTasks[record.ID] = true
+		}
+	}
+	seen := make(map[string]bool, len(in.Items))
+	for _, item := range in.Items {
+		if item.ID == "" || seen[item.ID] || item.ExpectedRevision == nil || *item.ExpectedRevision < 0 {
+			return invalid("请选择不同的任务审核并提供每条凭证的版本。")
+		}
+		seen[item.ID] = true
+		if !pendingTasks[item.ID] || g.checkReviewRevision(item.ID, item.ExpectedRevision) != nil {
+			return failure(409, "review_changed", "只能批量处理未变化的待审任务。本批未处理，请刷新后重新核对。")
+		}
+	}
+	for _, item := range in.Items {
+		decision := reviewInput{Decision: in.Decision, Note: in.Note, ExpectedRevision: item.ExpectedRevision}
+		if err := a.decideSubmission(g, now, item.ID, decision); err != nil {
+			return err
+		}
+	}
+	return nil
+}

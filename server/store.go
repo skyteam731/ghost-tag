@@ -149,7 +149,7 @@ func persistRoom(ctx context.Context, tx pgx.Tx, g *room) error {
 	return err
 }
 
-func (s *store) create(ctx context.Context, name string, minutes, ghosts int, expanded bool, preset *openingPreset, key requestKey) (any, error) {
+func (s *store) create(ctx context.Context, g *room, key requestKey) (any, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return nil, err
@@ -166,9 +166,7 @@ func (s *store) create(ctx context.Context, name string, minutes, ghosts int, ex
 		if err != nil {
 			return nil, err
 		}
-		g := newRoom(code, name, minutes, ghosts)
-		g.Expanded = expanded
-		preset.apply(g)
+		g.Code = code
 		payload, err := json.Marshal(g)
 		if err != nil {
 			return nil, err

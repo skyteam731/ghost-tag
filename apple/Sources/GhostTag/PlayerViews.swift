@@ -302,7 +302,9 @@ struct PlayerRoomView: View {
             locationTab.tabItem { Label("位置共享", systemImage: "location") }.tag(PlayerTab.location)
         }
         .tint(.primary)
-        .safeAreaInset(edge: .top, spacing: 0) { locationShortcut }
+        .safeAreaInset(edge: .top, spacing: 0) {
+            if tab != .location || liveMapRoute == nil { locationShortcut }
+        }
         .confirmationDialog("离开当前房间？", isPresented: $requestLeave, titleVisibility: .visible) {
             Button("离开房间", role: .destructive) { Task { await session.action("/leave") } }
             Button("取消", role: .cancel) {}
@@ -1023,10 +1025,10 @@ struct PlayerRoomView: View {
               current.code == room.code, current.viewer.id == room.viewer.id, current.liveWindowId == room.liveWindowId,
               current.status == .active, current.locationSharing?.publicActive == true,
               current.liveLocationJoined == true || openMap else { return }
-        var request: [String: Any] = ["enabled": true, "scope": "liveJoin"]
+        var request: [String: Any] = ["enabled": openMap || history, "scope": openMap ? "liveJoin" : "liveHistory"]
         if let id = current.liveWindowId {
             request["windowId"] = id
-            if current.locationSharing?.retainLastPoint == true { request["historyConsent"] = history }
+            if openMap && current.locationSharing?.retainLastPoint == true { request["historyConsent"] = history }
         }
         guard await session.action("/v2/location/consent", request), !isLocationStopPending,
               let latest = session.room, latest.code == room.code, latest.viewer.id == room.viewer.id,
@@ -1051,6 +1053,12 @@ struct PlayerRoomView: View {
 
     private var liveMapPage: some View {
         RoomScroll {
+            HStack {
+                Button("返回", systemImage: "chevron.left") { liveMapRoute = nil }.frame(minHeight: 44)
+                Spacer()
+                if room.liveLocationJoined == true { exitRoundButton }
+            }
+            Text("共享受众 · \(locationAudience)").font(.callout).foregroundStyle(.secondary)
             SessionFeedback(session: session)
             if room.liveLocationJoined == true, !room.canDisplaySharedPlayers {
                 Label("等待本轮有效定位，暂时只能查看自己的位置。", systemImage: "location.circle")
@@ -1063,7 +1071,6 @@ struct PlayerRoomView: View {
                     if room.liveAutoConsent == true {
                         Text("退出本轮后，仍每 30 秒向主持人发送位置。").font(.callout)
                     }
-                    exitRoundButton
                     Button("停止共享并撤回位置", role: .destructive) { stopSharedLocation() }
                         .frame(minHeight: 44)
                 }

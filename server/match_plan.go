@@ -176,6 +176,10 @@ func (a *api) editPlan(_ *http.Request, _ pgx.Tx, g *room, _ player, now time.Ti
 	if in.ExpectedPlanVersion != g.planVersion() {
 		return failure(409, "plan_changed", "计划、任务或共享设置已变化，请核对最新内容再保存。")
 	}
+	return a.writePlan(g, now, in)
+}
+
+func (a *api) writePlan(g *room, now time.Time, in planInput) error {
 	if !g.futureMinute(in.Minute, now) {
 		return invalid("请设置比赛尚未到达且早于终点的分钟数。")
 	}

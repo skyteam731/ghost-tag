@@ -1,7 +1,7 @@
 #if os(macOS)
 import Foundation
 
-/// Public configuration exchanged with the portal. Never encode a room snapshot.
+/// V1 is also used by the portal. V2 contains portable game content only.
 struct OpeningPreset: Codable, Equatable {
     enum LocationMode: String, Codable, CaseIterable {
         case manual, automatic, timetable, off
@@ -20,6 +20,8 @@ struct OpeningPreset: Codable, Equatable {
         let title: String
         let category: String
         let points: Int
+        var prompt: String?
+        var estimatedMinutes: Int?
     }
 
     let version: Int
@@ -31,17 +33,21 @@ struct OpeningPreset: Codable, Equatable {
     var scheduleMinutes: [Int]?
     var audienceRule: String?
     var retainLastPoint: Bool?
+    var cards: [KitCard]?
+    var tasks: [KitTask]?
+    var events: [KitEvent]?
 
     func hasValidSchedule(for minutes: Int) -> Bool {
+        guard (events ?? []).allSatisfy({ $0.minute > 0 && $0.minute < minutes }) else { return false }
         guard locationMode == .timetable else { return true }
         guard let scheduleMinutes, !scheduleMinutes.isEmpty else { return false }
         return scheduleMinutes.allSatisfy { $0 > 0 && $0 < minutes }
     }
 
-    static let maxBytes = 16 * 1024
+    static let maxBytes = 1024 * 1024
     static let catalog: [Entry] = load("catalog")
-    static let builtIns: [OpeningPreset] = load("presets")
-    private static let allowedIDs = Set((1...52).map { String(format: "t%02d", $0) })
+    static let builtIns: [OpeningPreset] = load("presets") + [.relay]
+    static let allowedIDs = Set((1...52).map { String(format: "t%02d", $0) })
 
     private static func load<T: Decodable>(_ name: String) -> [T] {
         guard let url = Bundle.main.url(forResource: name, withExtension: "json"),
@@ -62,18 +68,18 @@ struct OpeningPreset: Codable, Equatable {
     }
 
     static func decode(_ data: Data) throws -> Self {
-        guard data.count <= maxBytes else { throw PresetError("预设文件不能超过 16 KB。") }
+        guard data.count <= maxBytes else { throw PresetError("活动预设不能超过 1 MB。") }
         guard let document = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              Set(document.keys).isSubset(of: ["version", "name", "durationMinutes", "ghostCount", "locationMode",
-                                              "taskIds", "scheduleMinutes", "audienceRule", "retainLastPoint"]),
+              validKeys(document),
               let preset = try? JSONDecoder().decode(Self.self, from: data) else {
-            throw PresetError("预设格式有误，请选择鬼抓人导出的 JSON。")
+            throw PresetError("预设格式有误或包含不支持的字段。请选择鬼抓人导出的 JSON。")
         }
+        if preset.version == 1 && data.count > 16 * 1024 { throw PresetError("第 1 版预设不能超过 16 KB。") }
         return try preset.validated()
     }
 
     func validated() throws -> Self {
-        guard version == 1 else { throw PresetError("暂不支持这个版本的组局预设。") }
+        guard version == 1 || version == 2 else { throw PresetError("暂不支持这个版本的组局预设。") }
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, name.unicodeScalars.count <= 60,
               !name.unicodeScalars.contains(where: { $0.value < 32 || $0.value == 127 }) else {
@@ -82,14 +88,17 @@ struct OpeningPreset: Codable, Equatable {
         guard (1...720).contains(durationMinutes), (1...49).contains(ghostCount) else {
             throw PresetError("时长需为 1 至 720 分钟，鬼队需有 1 至 49 人。")
         }
-        guard taskIds.count <= 52, Set(taskIds).count == taskIds.count, Self.allowedIDs.isSuperset(of: taskIds) else {
+        if version == 2 {
+            try validateActivity()
+        } else if cards != nil || tasks != nil || events != nil || taskIds.count > 52 ||
+                    Set(taskIds).count != taskIds.count || !Self.allowedIDs.isSuperset(of: taskIds) {
             throw PresetError("开场任务有重复或未知编号。")
         }
         if let audienceRule, !["all", "reciprocal"].contains(audienceRule) {
             throw PresetError("请选择全场可看或参与者互见。")
         }
         guard hasValidSchedule(for: durationMinutes) else {
-            throw PresetError("至少设置一个开赛后、比赛结束前的共享时刻。")
+            throw PresetError("请核对比赛时长。所有预告与共享时刻须在开赛后、结束前。")
         }
         var copy = self
         copy.scheduleMinutes = locationMode == .timetable ? scheduleMinutes.map { Set($0).sorted() } : nil
@@ -97,22 +106,38 @@ struct OpeningPreset: Codable, Equatable {
         return copy
     }
 
-    var payload: [String: Any] {
-        var fields: [String: Any] = ["version": version, "locationMode": locationMode.rawValue, "taskIds": taskIds]
-        if locationMode == .timetable { fields["scheduleMinutes"] = Set(scheduleMinutes ?? []).sorted() }
-        if let audienceRule { fields["audienceRule"] = audienceRule }
-        if let retainLastPoint { fields["retainLastPoint"] = retainLastPoint }
+    func updating(name: String, minutes: Int, ghosts: Int) -> Self {
+        var copy = self
+        copy.name = name
+        copy.durationMinutes = minutes
+        copy.ghostCount = ghosts
+        return copy
+    }
+
+    func makePayload() throws -> [String: Any] {
+        guard var fields = try JSONSerialization.jsonObject(with: encoded()) as? [String: Any] else {
+            throw PresetError("未能生成建房数据。")
+        }
+        for key in ["name", "durationMinutes", "ghostCount"] { fields.removeValue(forKey: key) }
         return fields
     }
 
     func encoded() throws -> Data {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
-        return try encoder.encode(validated())
+        let candidate = try validated()
+        let data = try encoder.encode(candidate)
+        if data.count <= (version == 1 ? 16 * 1024 : Self.maxBytes) { return data }
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        let compact = try encoder.encode(candidate)
+        guard compact.count <= (version == 1 ? 16 * 1024 : Self.maxBytes) else {
+            throw PresetError("预设文件过大，请减少题面、提示或事件内容。")
+        }
+        return compact
     }
 }
 
-private struct PresetError: LocalizedError {
+struct PresetError: LocalizedError {
     let errorDescription: String?
     init(_ message: String) { errorDescription = message }
 }

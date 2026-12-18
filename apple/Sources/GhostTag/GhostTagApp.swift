@@ -232,8 +232,11 @@ struct ConnectionView: View {
                         token = issued
                     }
                     if create {
-                        await session.create(host: address, secret: token, name: name, minutes: minutes, ghosts: ghosts,
-                                             preset: preset?.payload, usesOwner: useOwner)
+                        do {
+                            let body = try preset?.updating(name: name, minutes: minutes, ghosts: ghosts).makePayload()
+                            await session.create(host: address, secret: token, name: name, minutes: minutes, ghosts: ghosts,
+                                                 preset: body, usesOwner: useOwner)
+                        } catch { session.errorMessage = error.localizedDescription }
                     }
                     else { await session.open(host: address, code: code, secret: token, usesOwner: useOwner) }
                 }

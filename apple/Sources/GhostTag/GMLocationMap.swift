@@ -57,7 +57,7 @@ struct GMLiveMap: View {
     private var sendingWindow: String? {
         guard let room = session.room, scenePhase == .active, room.status == .active,
               room.locationSharing?.publicActive == true, room.liveLocationJoined == true,
-              sharingWindow == room.liveWindowId else { return nil }
+              sharingWindow == room.liveWindowId, session.pendingGMExit == nil else { return nil }
         return sharingWindow
     }
 
@@ -69,7 +69,8 @@ struct GMLiveMap: View {
                 if let room = session.room, let sharing = room.locationSharing {
                     GMSharingControl(session: session, room: room, sharing: sharing)
                 }
-                Button("退出地图", action: leaveMap).keyboardShortcut(.cancelAction)
+                Button(sharingWindow != nil || session.room?.liveLocationJoined == true ? "停止我的共享并返回" : "返回主持台",
+                       action: leaveMap).keyboardShortcut(.cancelAction)
                     .disabled(session.busy)
             }.padding()
             Divider()
@@ -89,9 +90,16 @@ struct GMLiveMap: View {
             if status != .active { dismiss() }
         }
         .onChange(of: session.room?.liveWindowId) { newWindow in
-            if newWindow == nil { dismiss() }
+            if newWindow == nil || displayedRound != nil { dismiss() }
+            displayedRound = newWindow
             sharingWindow = nil
             locationError = nil
+        }
+        .onAppear { displayedRound = session.room?.liveWindowId }
+        .task(id: expiry) {
+            guard let end = expiry else { return }
+            do { try await Task.sleep(for: .seconds(max(0, end.timeIntervalSinceNow))) } catch { return }
+            if !Task.isCancelled && expiry == end { leaveMap() }
         }
         .task(id: sendingWindow) {
             if let window = sendingWindow { await sendLiveLocation(window) }
@@ -101,17 +109,26 @@ struct GMLiveMap: View {
     @ViewBuilder
     private func mapControls(_ room: RoomSnapshot, _ sharing: LocationSettings) -> some View {
         if sharing.liveTracking == true, sharing.publicActive == true, let window = room.liveWindowId {
-            Toggle("本轮公开主持人的位置", isOn: Binding(
-                get: { sharingWindow == window && room.liveLocationJoined == true },
-                set: { enabled in
-                    if !enabled { sharingWindow = nil }
-                    Task {
-                        if await changeConsent(enabled, window: window) && enabled {
-                            sharingWindow = window
-                        }
-                    }
+            if session.pendingGMExit == window {
+                Label("已停止上报，等待服务器确认撤回。", systemImage: "location.slash")
+                Button("重试撤回") { Task { await session.retryGMExit() } }
+            } else if room.liveLocationJoined == true {
+                if sharingWindow == window {
+                    Label("正在公开我的位置", systemImage: "location.fill")
+                } else {
+                    Label("本轮已授权，本机尚未上报。", systemImage: "location")
+                    Button("在本机恢复上报") { sharingWindow = window }
+                        .disabled(session.busy)
                 }
-            )).disabled(session.busy)
+                Button("只停止我的共享", role: .destructive) { stopSending(window) }
+            } else {
+                Button("公开我的位置", systemImage: "location") {
+                    Task {
+                        if await changeConsent(true, window: window), session.room?.liveWindowId == window,
+                           session.pendingGMExit == nil { sharingWindow = window }
+                    }
+                }.disabled(session.busy)
+            }
             Text(sharing.audienceRule == "reciprocal" ? "开启后约每 5 秒更新，参与者可见。退出地图即停止共享。" :
                     "开启后约每 5 秒更新，全场可见。退出地图即停止共享。")
                 .font(.callout).foregroundStyle(.secondary)
@@ -136,14 +153,21 @@ struct GMLiveMap: View {
         await session.action("/v2/location/consent", ["scope": "liveJoin", "enabled": enabled, "windowId": window])
     }
 
+    @State private var displayedRound: String?
+
+    private var expiry: Date? { session.room?.liveMapExpiry(receivedAt: session.receivedAt) }
+
+    private func stopSending(_ window: String) {
+        sharingWindow = nil
+        locationError = nil
+        session.requestGMExit(window: window)
+    }
+
     private func leaveMap() {
         let window = sharingWindow ?? session.room?.liveWindowId
         let shouldWithdraw = sharingWindow != nil || session.room?.liveLocationJoined == true
-        sharingWindow = nil
+        if shouldWithdraw, let window { stopSending(window) }
         dismiss()
-        if shouldWithdraw, let window {
-            Task { _ = await changeConsent(false, window: window) }
-        }
     }
 
     private func sendLiveLocation(_ window: String) async {

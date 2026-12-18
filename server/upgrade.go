@@ -89,6 +89,7 @@ func (a *api) upgradeRoutes(m *http.ServeMux) {
 	m.HandleFunc("POST "+v+"/players/{id}", post(a, gm, updatePlayer))
 	m.HandleFunc("POST "+v+"/players/batch", post(a, gm, updatePlayerBatch))
 	m.HandleFunc("POST "+v+"/reviews", post(a, "player", a.saveReview))
+	m.HandleFunc("POST "+v+"/reviews/batch", post(a, gm, a.reviewTaskBatch))
 	m.HandleFunc("POST "+v+"/reviews/{id}/decision", post(a, gm, a.decideReview))
 	m.HandleFunc("GET "+v+"/reviews/{id}/photo", a.photo)
 	m.HandleFunc("GET "+v+"/location/history", a.locationHistory)
@@ -107,6 +108,10 @@ func configurable(g *room) bool {
 }
 
 func (a *api) configureTask(_ *http.Request, _ pgx.Tx, g *room, _ player, now time.Time, input taskConfig) error {
+	return a.saveTask(g, now, &input)
+}
+
+func (a *api) saveTask(g *room, now time.Time, input *taskConfig) error {
 	if !configurable(g) {
 		return wrongPhase()
 	}
@@ -115,7 +120,13 @@ func (a *api) configureTask(_ *http.Request, _ pgx.Tx, g *room, _ player, now ti
 	}
 	input.ExpectedPlanVersion = ""
 	if input.ID == "" {
-		if len(g.TaskConfigs) >= 150 {
+		customCount := 0
+		for id := range g.TaskConfigs {
+			if _, builtin := a.cards[id]; !builtin {
+				customCount++
+			}
+		}
+		if customCount >= 150 {
 			return invalid("自定义任务数量已到上限。")
 		}
 		id, err := opaqueID()
@@ -246,7 +257,7 @@ func (a *api) configureTask(_ *http.Request, _ pgx.Tx, g *room, _ player, now ti
 		g.TaskConfigs = make(map[string]taskConfig)
 	}
 	g.Expanded = true
-	g.TaskConfigs[input.ID] = input
+	g.TaskConfigs[input.ID] = *input
 	g.Published[input.ID] = publish
 	if publish {
 		g.clearEmptyWave(previousMinute)
@@ -303,6 +314,10 @@ func (g *room) eligible(playerID, taskID string) bool {
 }
 
 func configureCard(_ *http.Request, _ pgx.Tx, g *room, _ player, _ time.Time, card marketplaceCard) error {
+	return g.saveCard(&card)
+}
+
+func (g *room) saveCard(card *marketplaceCard) error {
 	if !configurable(g) {
 		return wrongPhase()
 	}
@@ -336,7 +351,7 @@ func configureCard(_ *http.Request, _ pgx.Tx, g *room, _ player, _ time.Time, ca
 	if card.Effect == nil {
 		card.Effect = g.Shop[card.ID].Effect
 	}
-	if card.Effect != nil && *card.Effect != "" && *card.Effect != taskHintEffect && cityEffect(card) == "" {
+	if card.Effect != nil && *card.Effect != "" && *card.Effect != taskHintEffect && cityEffect(*card) == "" {
 		return invalid("未知卡片效果。")
 	}
 	if card.effectName() != g.Shop[card.ID].effectName() {
@@ -351,14 +366,14 @@ func configureCard(_ *http.Request, _ pgx.Tx, g *room, _ player, _ time.Time, ca
 			}
 		}
 	}
-	if cityEffect(card) == "bonus3" && card.Status != "blocked" {
+	if cityEffect(*card) == "bonus3" && card.Status != "blocked" {
 		return invalid("积分补给只能作为奖励发放，请设为不可购买。")
 	}
 	if g.Shop == nil {
 		g.Shop = make(map[string]marketplaceCard)
 	}
 	g.Expanded = true
-	g.Shop[card.ID] = card
+	g.Shop[card.ID] = *card
 	return nil
 }
 

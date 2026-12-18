@@ -1,7 +1,7 @@
 openapi: 3.0.3
 info:
   title: 鬼抓人 API
-  version: 2.0.0
+  version: 2.1.0
   description: |
     房间快照是客户端的状态来源。事件连接只通知房间版本发生变化，收到通知后应重新获取快照。
     JSON POST 请求必须携带 Idempotency-Key。同一次操作重试时保留请求内容和原键。原始媒体上传单独创建对象。
@@ -648,6 +648,43 @@ paths:
         default:
           $ref: '#/components/responses/Error'
 
+  /rooms/{code}/v2/reviews/batch:
+    parameters:
+      - $ref: '#/components/parameters/RoomCode'
+    post:
+      operationId: reviewTaskBatch
+      summary: 主持人在比赛中或暂停时原子审核任务，凭证或计划已变则整批拒绝
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [decision, expectedPlanVersion, items]
+              properties:
+                decision: {type: string, enum: [approve, reject]}
+                note: {type: string, maxLength: 250}
+                expectedPlanVersion: {type: string}
+                items:
+                  type: array
+                  minItems: 1
+                  maxItems: 50
+                  items:
+                    type: object
+                    required: [id, expectedRevision]
+                    additionalProperties: false
+                    properties:
+                      id: {type: string}
+                      expectedRevision: {type: integer, minimum: 0}
+      responses:
+        '200':
+          $ref: '#/components/responses/Ok'
+        default:
+          $ref: '#/components/responses/Error'
+
   /rooms/{code}/v2/reviews/{id}/decision:
     parameters:
       - $ref: '#/components/parameters/RoomCode'
@@ -812,7 +849,7 @@ paths:
     post:
       tags: [位置]
       summary: 玩家同意或撤回一类定位用途
-      description: liveAuto 同意在平时向主持人回传并在全场共享时段自动加入。liveJoin 管理本次全场共享的加入状态。liveStop 撤回该玩家的位置和共享授权。主持人可用 liveJoin 管理自身的位置。区域判定另行授权。
+      description: liveAuto 同意在平时向主持人回传并在全场共享时段自动加入。liveJoin 管理本次全场共享的加入状态。liveHistory 只通过 enabled 改动本轮回看授权，不会加入共享。liveStop 撤回该玩家的位置和共享授权。主持人可用 liveJoin 管理自身的位置。区域判定另行授权。
       operationId: setLocationConsentV2
       parameters:
         - $ref: '#/components/parameters/IdempotencyKey'
@@ -1143,12 +1180,13 @@ components:
         preset:
           type: object
           additionalProperties: false
+          description: 第一版最多 52 个内置任务。第二版还必须包含 cards、tasks、events 三个数组，可为空。文件最大 1 MiB，q1 至 q150 和 c1 至 c100 是文件内编号。
           required: [version, taskIds, locationMode]
           properties:
-            version: {type: integer, enum: [1]}
+            version: {type: integer, enum: [1, 2]}
             taskIds:
               type: array
-              maxItems: 52
+              maxItems: 202
               uniqueItems: true
               items: {type: string}
             locationMode: {type: string, enum: ['off', manual, automatic, timetable]}
@@ -1156,6 +1194,54 @@ components:
               $ref: '#/components/schemas/ScheduleMinutes'
             audienceRule: {type: string, enum: [all, reciprocal]}
             retainLastPoint: {type: boolean, default: false}
+
+            cards:
+              type: array
+              maxItems: 100
+              items:
+                type: object
+                additionalProperties: false
+                required: [ref, title, description, price, status]
+                properties:
+                  ref: {type: string}
+                  title: {type: string}
+                  description: {type: string}
+                  price: {type: integer}
+                  status: {type: string}
+                  effect: {type: string}
+            tasks:
+              type: array
+              maxItems: 202
+              items:
+                type: object
+                additionalProperties: false
+                required: [ref, title, category, prompt, points]
+                properties:
+                  ref: {type: string}
+                  title: {type: string}
+                  category: {type: string}
+                  prompt: {type: string}
+                  points: {type: integer}
+                  tags: {type: array, items: {type: string}}
+                  rewardRef: {type: string}
+                  durationMinutes: {type: integer}
+                  estimatedMinutes: {type: integer}
+                  hint: {type: string}
+                  teamOnce: {type: boolean}
+            events:
+              type: array
+              maxItems: 1071
+              items:
+                type: object
+                additionalProperties: false
+                required: [kind, minute]
+                properties:
+                  kind: {type: string}
+                  minute: {type: integer}
+                  title: {type: string}
+                  publicNote: {type: string}
+                  showDetails: {type: boolean}
+                  taskIds: {type: array, items: {type: string}}
 
     CreateRoomResponse:
       type: object
@@ -1255,6 +1341,7 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/Task'
+        supportsReviewBatch: {type: boolean, description: 仅主持人可见}
         supportsTaskWaves:
           type: boolean
           description: 服务端支持分批放题。旧版服务端可能省略。
@@ -2109,9 +2196,9 @@ components:
           type: boolean
         scope:
           type: string
-          enum: [auto, public, penalty, liveAuto, liveJoin, liveStop]
+          enum: [auto, public, penalty, liveAuto, liveJoin, liveStop, liveHistory]
           default: auto
-        windowId: {type: string, description: liveJoin 请求带当前 liveWindowId}
+        windowId: {type: string, description: liveJoin 和 liveHistory 使用当前 liveWindowId}
         historyConsent: {type: boolean, description: 仅 liveJoin 且 enabled 为真可选择本轮留存，false 清除本轮待留存的点}
 
     LocationSampleRequest:

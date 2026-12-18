@@ -58,6 +58,7 @@ struct GMRoomView: View {
     @State private var announcement = ""
     @State private var sendingAnnouncement = false
     @State private var selectedReview: RoomReview?
+    @State private var showBatchReviews = false
     @State private var reviewFilter = ""
     @State private var pendingReviewsOnly = false
     @State private var reviewKind = GMReviewKind.all
@@ -114,6 +115,13 @@ struct GMRoomView: View {
             }
             .safeAreaInset(edge: .top, spacing: 0) {
                 GMMatchStatusBar(room: room, session: session) { showPendingReviews(.all) }
+                if session.pendingGMExit != nil {
+                    HStack {
+                        Label("本机已停止发送，正在撤回主持人位置。", systemImage: "location.slash")
+                        Spacer()
+                        Button("立即重试") { Task { await session.retryGMExit() } }
+                    }.padding(10)
+                }
             }
             .toolbar {
                 Menu("设置", systemImage: "gearshape") {
@@ -126,6 +134,13 @@ struct GMRoomView: View {
                     Task { await session.refresh() }
                 }
                 .keyboardShortcut("r", modifiers: .command)
+            }
+        }
+        .task(id: session.pendingGMExit) {
+            guard let window = session.pendingGMExit else { return }
+            while !Task.isCancelled && session.pendingGMExit == window {
+                await session.retryGMExit()
+                do { try await Task.sleep(for: .seconds(5)) } catch { return }
             }
         }
         .sheet(isPresented: $editingMatch) {
@@ -144,6 +159,9 @@ struct GMRoomView: View {
                 selectedReview = $0
             }
             .id(review.id)
+        }
+        .sheet(isPresented: $showBatchReviews) {
+            GMReviewBatch(session: session, candidates: filteredReviews)
         }
         .sheet(isPresented: $showAlerts) { RoomAlertSettings() }
         .sheet(item: $selectedEditor) { editor in
@@ -600,6 +618,15 @@ struct GMRoomView: View {
                         }
                     }
                     Toggle("仅待审", isOn: $pendingReviewsOnly)
+                }
+                if room.supportsReviewBatch == true && [.active, .paused].contains(room.status) {
+                    let pendingTasks = sorted.filter(GMReviewSelection.eligible).count
+                    HStack {
+                        Button("批量审核任务…", systemImage: "checklist") { showBatchReviews = true }
+                            .disabled(pendingTasks == 0 || session.busy)
+                        Text("当前筛选下 \(pendingTasks) 条待审任务 · 抓捕须单独确认")
+                            .font(.callout).foregroundStyle(.secondary)
+                    }
                 }
             }
             if sorted.isEmpty {
